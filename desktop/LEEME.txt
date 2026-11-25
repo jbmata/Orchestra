@@ -6,8 +6,12 @@ y selector nativo de carpetas; el motor multiagente sigue siendo 100 % Rust.
 
 PRIMERA PRUEBA
 1. Pulsa Examinar y elige una copia de prueba de tu proyecto.
-2. Pulsa Detectar agentes. Los CLI oficiales deben estar instalados en PATH.
-3. Si hace falta, selecciona el proveedor y pulsa Iniciar sesión.
+2. Pulsa Detectar. Si falta un proveedor, pulsa Instalar en su tarjeta.
+   Orchestra descarga su instalador oficial y muestra el progreso en Registro.
+   Para Gemini instala Node.js LTS con WinGet si falta una version compatible;
+   Windows puede solicitar permiso para instalarlo. Si no hay WinGet, el Registro
+   indica como instalar Node.js. Detener cancela el proceso del instalador.
+3. Al terminar se vuelven a detectar los proveedores. Pulsa Login en su tarjeta.
    Completa su flujo oficial en la terminal y vuelve a detectar.
 4. Mantén Solo lectura y ejecuta la tarea inicial para comprobar la respuesta.
 5. Consulta Registro si hay un error. Cancelar detiene el proceso y sus descendientes.
@@ -37,7 +41,8 @@ Sesiones y Memoria consultan los datos de la carpeta seleccionada.
 Validar Rust ejecuta cargo check, cargo test y cargo clippy: necesita Rust y
 el toolchain stable-x86_64-pc-windows-gnu, además de Cargo.toml en el proyecto.
 
-La GUI no instala ni autentica proveedores automáticamente. No pide API keys.
+La instalacion se inicia solo al pulsar Instalar. El login ocurre en el proveedor.
+Mantén Install-Provider.ps1 junto al ejecutable. La GUI no pide API keys.
 Cancelar cierra el proceso CLI completo; un turno incompleto no se registra.
 
 Las pruebas automáticas usan procesos simulados. Para validar las integraciones

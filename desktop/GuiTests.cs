@@ -22,6 +22,15 @@ internal static class GuiTests
         Console.OutputEncoding = new UTF8Encoding(false);
         if (args.Length > 0 && args[0] == "--late-marker") { Thread.Sleep(900); File.WriteAllText(args[1], "survived"); return 0; }
         if (args.Length > 0 && args[0] == "--echo-args") { Console.WriteLine(Json.Serialize(args.Skip(1).ToArray())); return 0; }
+        if (args.Length > 0 && args[0] == "--install-provider") {
+            string modeFile = Path.Combine(args[2], "install-mode");
+            string mode = File.Exists(modeFile) ? File.ReadAllText(modeFile) : "ok";
+            Console.WriteLine("installer ready"); Console.Out.Flush();
+            if (mode == "slow") Thread.Sleep(15000);
+            if (mode == "fail") { Console.Error.WriteLine("installer failed"); return 7; }
+            if (mode != "missing") File.WriteAllText(Path.Combine(args[2], "gemini-installed"), "yes");
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "--storage-dir") return Fixture(args);
 
         string executable = System.Reflection.Assembly.GetExecutingAssembly().Location;
@@ -32,10 +41,12 @@ internal static class GuiTests
         try {
             TestArguments(executable);
             TestDefaultWorkspaceResolution();
+            TestInstallerArguments();
 
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-            var window = new OrchestraWindow(executable, root, false);
+            var window = new OrchestraWindow(executable, root, false, key =>
+                new ProcessStartInfo(executable, "--install-provider " + key + " " + OrchestraDesktop.Quote(root)));
             window.Loaded += async delegate {
                 try { await TestWindow(window); }
                 catch (Exception error) { failures++; Console.Error.WriteLine(error); }
@@ -88,6 +99,9 @@ internal static class GuiTests
         await window.CurrentOperation;
         Check(window.OutputText.Contains("Sesión iniciada") && window.OutputText.Contains("No instalado"),
             "Detection shows installed providers and authentication");
+        Check(window.ProviderActionText("gemini") == "Instalar" && window.ProviderActionText("codex") == "Login",
+            "Missing providers offer Install and installed providers offer Login");
+        await TestInstallation(window);
 
         string prompt = "Una tarea con \"comillas\", & caracteres\nsegunda línea y ruta C:\\final\\";
         window.SwitchMode(WorkspaceMode.Run);
@@ -187,6 +201,51 @@ internal static class GuiTests
         window.CurrentOperation = Task.FromResult(0);
     }
 
+    private static void TestInstallerArguments()
+    {
+        foreach (string provider in new[] { "codex", "claude", "gemini" }) {
+            var info = OrchestraWindow.OfficialInstallerStartInfo(provider);
+            Check(info.FileName.EndsWith(@"WindowsPowerShell\v1.0\powershell.exe") &&
+                info.Arguments.Contains("-File ") && info.Arguments.EndsWith("-Provider " + provider),
+                "Official installer uses a fixed PowerShell script for " + provider);
+        }
+        bool rejected = false;
+        try { OrchestraWindow.OfficialInstallerStartInfo("gemini & echo unsafe"); }
+        catch (ArgumentException) { rejected = true; }
+        Check(rejected, "Installer rejects unknown providers before launching commands");
+    }
+
+    private static async Task TestInstallation(OrchestraWindow window)
+    {
+        string mode = Path.Combine(window.FolderPath, "install-mode");
+        string marker = Path.Combine(window.FolderPath, "gemini-installed");
+        foreach (string failure in new[] { "fail", "missing", "slow" }) {
+            File.WriteAllText(mode, failure);
+            window.TriggerInstall("gemini");
+            if (failure == "slow") {
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (!window.LogText.Contains("installer ready") && DateTime.UtcNow < deadline) await Task.Delay(20);
+                Check(window.LogText.Contains("installer ready") && window.StopActionEnabled,
+                    "Installation streams progress without blocking the GUI");
+                await window.StopAsync();
+            }
+            await window.CurrentOperation;
+            Check(!File.Exists(marker) && window.ProviderActionText("gemini") == "Instalar" &&
+                (failure == "fail" ? window.StatusText.StartsWith("Ha fallado") :
+                failure == "missing" ? window.StatusText.Contains("no se detecta") : window.StatusText.StartsWith("Cancelado")),
+                "Installation does not report success after " + failure);
+        }
+        File.Delete(mode);
+        window.TriggerInstall("gemini");
+        await window.CurrentOperation;
+        Check(File.Exists(marker) && window.StatusText.StartsWith("Instalado: gemini") &&
+            window.ProviderActionText("gemini") == "Login" && window.LogText.Contains("installer ready"),
+            "Installation re-detects the provider, preserves its log and enables Login");
+        File.Delete(marker);
+        window.TriggerDetect();
+        await window.CurrentOperation;
+    }
+
     private static void SaveVisualScreenshot(FrameworkElement element, string path)
     {
         int w = Math.Max(1, (int)Math.Round(element.ActualWidth));
@@ -203,7 +262,8 @@ internal static class GuiTests
         Console.OutputEncoding = new UTF8Encoding(false);
         string command = args[2];
         if (command == "detect") {
-            Console.WriteLine("[{\"agent\":\"codex\",\"display_name\":\"OpenAI Codex CLI\",\"availability\":{\"installed\":true,\"version\":\"0.114.0\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"claude\",\"display_name\":\"Claude Code\",\"availability\":{\"installed\":true,\"version\":\"2.1.12\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"gemini\",\"display_name\":\"Google Gemini CLI\",\"availability\":{\"installed\":false},\"auth\":{\"status\":\"unauthenticated\"}}]");
+            bool gemini = File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(args[1])), "gemini-installed"));
+            Console.WriteLine("[{\"agent\":\"codex\",\"display_name\":\"OpenAI Codex CLI\",\"availability\":{\"installed\":true,\"version\":\"0.114.0\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"claude\",\"display_name\":\"Claude Code\",\"availability\":{\"installed\":true,\"version\":\"2.1.12\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"gemini\",\"display_name\":\"Google Gemini CLI\",\"availability\":{\"installed\":" + (gemini ? "true" : "false") + "},\"auth\":{\"status\":\"unauthenticated\"}}]");
             return 0;
         }
         if (command == "fail") { Console.Error.WriteLine("expected failure"); return 7; }

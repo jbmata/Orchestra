@@ -15,7 +15,11 @@ try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar la CLI de Orchestra.' }
     New-Item -ItemType Directory -Force -Path $output | Out-Null
+    $iconPath = Join-Path $PSScriptRoot 'assets/orchestra.ico'
+    $iconArgs = @()
+    if (Test-Path -LiteralPath $iconPath) { $iconArgs += "/win32icon:$iconPath" }
     & $compiler /nologo /codepage:65001 /target:winexe /platform:anycpu /optimize+ `
+        @iconArgs `
         "/out:$output/Orchestra-Desktop.exe" `
         "/r:$wpfDir/PresentationFramework.dll" `
         "/r:$wpfDir/PresentationCore.dll" `
@@ -27,5 +31,6 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot "target/$profile/orchestra.exe") -Destination (Join-Path $output 'orchestra.exe') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE'), (Join-Path $projectRoot 'NOTICE') -Destination $output -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LEEME.txt') -Destination $output -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-Provider.ps1') -Destination $output -Force
     Write-Output (Join-Path $output 'Orchestra-Desktop.exe')
 } finally { Pop-Location }

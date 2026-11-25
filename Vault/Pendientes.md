@@ -22,6 +22,8 @@ _Última actualización: 2026-11-25_
 - [x] Mostrar `task["error"]` y `task["worktree"]` en el resumen de ejecución de plan en la nueva interfaz WPF (`desktop/OrchestraGui.cs`) y regenerar `dist/Orchestra/Orchestra-Desktop.exe` con `.\desktop\build.ps1`.
 
 ## Verificación con cuentas reales
+- [x] Instalación asistida de CLI desde la GUI implementada y empaquetada: instalador oficial → comprobar versión → refrescar detección → botón Login. Pruebas: 29 GUI y 9 del script, con efectos externos simulados. Véase [[2026-11-25-instalacion-cli-desde-gui]].
+- [ ] Validar las descargas e instalaciones reales de Codex, Claude y Gemini desde la GUI en una cuenta de prueba, incluida la dependencia Node.js/WinGet y una instalación sin WinGet. Cancelar no revierte paquetes ya instalados.
 - [x] Preparar un ejecutable gráfico de Windows que reutilice la CLI, con diagnóstico, login oficial, tareas, planes aislados, sesiones, memoria y validación Rust. Véase [[Interfaz-Windows]].
 - [x] Verificar automáticamente el panel con procesos simulados: **19/19 comprobaciones WPF** en la revisión actual; suite Rust **63/63 sin exclusiones** y Clippy sin avisos. El fallo de terminación está corregido. Esto no sustituye la validación con proveedores reales; véase [[Estado]].
 - [ ] Abrir el panel en el escritorio del usuario y completar la lista manual de [[Interfaz-Windows]] con al menos un CLI autenticado; repetir después con los otros proveedores y un plan multiagente.

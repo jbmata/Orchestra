@@ -430,6 +430,7 @@ internal sealed class OrchestraWindow : Window
 </ResourceDictionary>";
 
     private readonly string executable;
+    private readonly Func<string, ProcessStartInfo> installerStartInfo;
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
     private readonly List<UIElement> editingControls = new List<UIElement>();
     private readonly Dictionary<WorkspaceMode, Button> navButtons = new Dictionary<WorkspaceMode, Button>();
@@ -496,9 +497,10 @@ internal sealed class OrchestraWindow : Window
     internal bool PrimaryActionEnabled { get { return primaryCta.IsEnabled; } }
     internal bool StopActionEnabled { get { return stopBtn.IsEnabled; } }
 
-    internal OrchestraWindow(string cliExecutable, string initialFolder, bool autoDetect)
+    internal OrchestraWindow(string cliExecutable, string initialFolder, bool autoDetect, Func<string, ProcessStartInfo> installerFactory = null)
     {
         executable = cliExecutable;
+        installerStartInfo = installerFactory ?? OfficialInstallerStartInfo;
         autoDetectOnLoad = autoDetect;
 
         Title = "Orchestra";
@@ -562,13 +564,10 @@ internal sealed class OrchestraWindow : Window
         // Brand Header
         var brandRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 0, 0, 18) };
         var emblem = new Border {
-            Width = 34, Height = 34, CornerRadius = new CornerRadius(9),
-            Background = new LinearGradientBrush(ColorFrom("#6366F1"), ColorFrom("#8B5CF6"), 45),
-            Margin = new Thickness(0, 0, 11, 0),
-            Child = new TextBlock {
-                Text = "◎", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            }
+            Width = 36, Height = 36, CornerRadius = new CornerRadius(9),
+            Background = Brushes.Black, BorderBrush = Brush("#263144"), BorderThickness = new Thickness(1),
+            Margin = new Thickness(0, 0, 11, 0), Padding = new Thickness(4),
+            Child = CreateLogoMark(26)
         };
         var brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         brandText.Children.Add(new TextBlock { Text = "Orchestra", FontSize = 17, FontWeight = FontWeights.Bold, Foreground = TextPrimary });
@@ -937,7 +936,10 @@ internal sealed class OrchestraWindow : Window
             Content = "Login", Style = (Style)FindResource("ModernButton"),
             Padding = new Thickness(8, 2, 8, 2), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center
         };
-        loginBtn.Click += delegate { LaunchOfficialLogin(key); };
+        loginBtn.Click += delegate {
+            if (providerBadges[key].Installed == false) TriggerInstall(key);
+            else LaunchOfficialLogin(key);
+        };
         DockPanel.SetDock(loginBtn, Dock.Right);
         dock.Children.Add(loginBtn);
         editingControls.Add(loginBtn);
@@ -953,7 +955,7 @@ internal sealed class OrchestraWindow : Window
         dock.Children.Add(left);
         border.Child = dock;
 
-        providerBadges[key] = new ProviderBadge { Dot = dot, Subtitle = sub, BrandBrush = brandColor };
+        providerBadges[key] = new ProviderBadge { Dot = dot, Subtitle = sub, BrandBrush = brandColor, Action = loginBtn };
         parent.Children.Add(border);
     }
 
@@ -1068,6 +1070,64 @@ internal sealed class OrchestraWindow : Window
         CurrentOperation = ExecuteAsync("detect", new List<string> { "detect", "--json" }, false);
     }
 
+    internal string ProviderActionText(string key) { return providerBadges[key].Action.Content.ToString(); }
+
+    internal void TriggerInstall(string key)
+    {
+        if (!CurrentOperation.IsCompleted) return;
+        CurrentOperation = InstallProviderAsync(key);
+    }
+
+    internal static ProcessStartInfo OfficialInstallerStartInfo(string key)
+    {
+        if (key != "codex" && key != "claude" && key != "gemini") throw new ArgumentException("Proveedor desconocido.");
+        string script = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Install-Provider.ps1");
+        if (!File.Exists(script)) throw new FileNotFoundException("Falta Install-Provider.ps1 junto al lanzador.");
+        return new ProcessStartInfo(
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + OrchestraDesktop.Quote(script) + " -Provider " + key);
+    }
+
+    private static void RefreshProcessPath()
+    {
+        string paths = String.Join(";", new[] {
+            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine),
+            Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User),
+            Environment.GetEnvironmentVariable("Path"),
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin"),
+            System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm")
+        });
+        Environment.SetEnvironmentVariable("Path", String.Join(";", Environment.ExpandEnvironmentVariables(paths)
+            .Split(';').Where(p => !String.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase)));
+    }
+
+    private async Task InstallProviderAsync(string key)
+    {
+        try {
+            if (!providerBadges.ContainsKey(key)) throw new ArgumentException("Proveedor desconocido.");
+            RefreshProcessPath();
+            var info = installerStartInfo(key);
+            // Installers run outside the project so npm cannot consume project configuration.
+            info.WorkingDirectory = System.IO.Path.GetTempPath();
+            bool ok = await ExecuteAsync("install", new List<string>(), false, info);
+            if (!ok) return;
+            string installLog = LogText;
+            RefreshProcessPath();
+            bool detected = await ExecuteAsync("detect", new List<string> { "detect", "--json" }, false);
+            logTextBox.AppendText("\nINSTALACIÓN\n" + installLog);
+            if (detected && providerBadges[key].Installed == true)
+                SetStatus("Instalado: " + key + ". Pulsa Login para iniciar sesión.", AccentEmerald);
+            else {
+                SetStatus("El instalador terminó, pero no se detecta " + key + ". Revisa el Registro.", AccentRose);
+                SetOutputTab(true);
+            }
+        } catch (Exception error) {
+            logTextBox.AppendText(error.Message + Environment.NewLine);
+            SetStatus("Error de instalación: " + error.Message, AccentRose);
+            SetOutputTab(true);
+        }
+    }
+
     internal void TriggerRunPlan()
     {
         if (!CurrentOperation.IsCompleted) return;
@@ -1166,6 +1226,7 @@ internal sealed class OrchestraWindow : Window
         // Only fixed official commands enter the interactive shell; prompts and paths never do.
         string command = providerKey == "codex" ? "codex login" : providerKey == "claude" ? "claude auth login" : "gemini";
         try {
+            RefreshProcessPath();
             string wd = Directory.Exists(folderBox.Text) ? folderBox.Text : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             Process.Start(new ProcessStartInfo("cmd.exe", "/K " + command) { UseShellExecute = true, WorkingDirectory = wd });
             SetStatus("Completa el inicio de sesión oficial de " + providerKey + " en la terminal y pulsa Detectar.", AccentSky);
@@ -1174,9 +1235,10 @@ internal sealed class OrchestraWindow : Window
         }
     }
 
-    internal async Task ExecuteAsync(string operation, List<string> arguments, bool events)
+    internal async Task<bool> ExecuteAsync(string operation, List<string> arguments, bool events, ProcessStartInfo processInfo = null)
     {
-        if (running != null) return;
+        if (running != null) return false;
+        bool succeeded = false;
         rawStdout.Clear();
         plainOutput.Clear();
         logTextBox.Clear();
@@ -1189,22 +1251,26 @@ internal sealed class OrchestraWindow : Window
         if (mapActive) SetupMapCanvas(operation);
         else if (events) SetupStreamingCanvas(operation);
         else SetupRunningCanvas(operation);
+        if (operation == "install") SetOutputTab(true);
 
         try {
             string project = System.IO.Path.GetFullPath(folderBox.Text);
             if (!Directory.Exists(project)) throw new DirectoryNotFoundException("La carpeta de proyecto no existe.");
-            if (!File.Exists(executable)) throw new FileNotFoundException("Falta orchestra.exe junto al lanzador gráfico.");
+            if (processInfo == null && !File.Exists(executable)) throw new FileNotFoundException("Falta orchestra.exe junto al lanzador gráfico.");
             var args = new List<string> { "--storage-dir", System.IO.Path.Combine(project, ".orchestra", "sessions") };
             args.AddRange(arguments);
             string commandLine = String.Join(" ", args.Select(OrchestraDesktop.Quote));
             if (commandLine.Length > 30000)
                 throw new InvalidOperationException("La tarea es demasiado larga para este lanzador de Windows.");
 
-            var info = new ProcessStartInfo(executable, commandLine) {
-                WorkingDirectory = project, UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
-            };
+            if (operation == "detect") RefreshProcessPath();
+            var info = processInfo ?? new ProcessStartInfo(executable, commandLine) { WorkingDirectory = project };
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            info.StandardOutputEncoding = Encoding.UTF8;
+            info.StandardErrorEncoding = Encoding.UTF8;
             SetRunningState(true, operation);
 
             using (var job = new ProcessJob())
@@ -1215,9 +1281,10 @@ internal sealed class OrchestraWindow : Window
                 try { job.Attach(process); }
                 catch { process.Kill(); throw; }
                 await Task.WhenAll(
-                    PumpAsync(process.StandardOutput, events, false),
+                    PumpAsync(process.StandardOutput, events, operation == "install"),
                     PumpAsync(process.StandardError, false, true),
                     Task.Run((Action)process.WaitForExit));
+                succeeded = process.ExitCode == 0 && !cancelled;
 
                 if (mapActive) {
                     planMap.Finish(process.ExitCode == 0, cancelled);
@@ -1250,6 +1317,7 @@ internal sealed class OrchestraWindow : Window
             mapActive = false;
             SetRunningState(false, operation);
         }
+        return succeeded;
     }
 
     private void SetRunningState(bool active, string operation)
@@ -1257,7 +1325,7 @@ internal sealed class OrchestraWindow : Window
         foreach (UIElement el in editingControls) el.IsEnabled = !active;
         stopBtn.IsEnabled = active;
         stopBtn.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-        if (active) SetStatus("Ejecutando " + operation + "…", AccentIndigo);
+        if (active) SetStatus(operation == "install" ? "Instalando CLI oficial…" : "Ejecutando " + operation + "…", AccentIndigo);
     }
 
     private void SetStatus(string message, SolidColorBrush dotColor)
@@ -1378,6 +1446,7 @@ internal sealed class OrchestraWindow : Window
         string title = operation == "agora" ? "Debate en curso en el Ágora…"
             : operation == "plan" ? "Generando y validando plan DAG…"
             : operation == "detect" ? "Detectando proveedores CLI locales…"
+            : operation == "install" ? "Instalando CLI oficial. Consulta el progreso en Registro…"
             : "Ejecutando " + operation + "…";
         stack.Children.Add(new TextBlock { Text = title, FontSize = 14.5, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary });
         stack.Children.Add(new TextBlock {
@@ -1456,6 +1525,9 @@ internal sealed class OrchestraWindow : Window
         badge.Dot.Fill = dotBrush;
         badge.Subtitle.Text = installed && !String.IsNullOrEmpty(version) ? statusLabel + " · " + version : statusLabel;
         badge.Subtitle.Foreground = installed ? TextSecondary : TextMuted;
+        badge.Installed = installed;
+        badge.Action.Content = installed ? "Login" : "Instalar";
+        badge.Action.ToolTip = installed ? "Iniciar sesión con el proveedor oficial" : "Instalar la CLI oficial" + (key == "gemini" ? " y Node.js LTS si hace falta (WinGet)" : "");
     }
 
     private void RenderAgora()
@@ -1819,15 +1891,40 @@ internal sealed class OrchestraWindow : Window
         return item.TryGetValue(key, out value) && value != null ? value.ToString() : "";
     }
 
+    private static readonly Geometry LogoInnerArch = ParseFrozenGeometry("M 130 356 A 126 126 0 0 1 382 356 L 346 356 A 90 90 0 0 0 166 356 Z");
+    private static readonly Geometry LogoOuterLeftArch = ParseFrozenGeometry("M 56 356 A 200 200 0 0 1 237 156.90 L 237 193.10 A 164 164 0 0 0 92 356 Z");
+    private static readonly Geometry LogoOuterRightArch = ParseFrozenGeometry("M 275 156.90 A 200 200 0 0 1 456 356 L 420 356 A 164 164 0 0 0 275 193.10 Z");
+
+    private static Geometry ParseFrozenGeometry(string data)
+    {
+        var g = Geometry.Parse(data);
+        g.Freeze();
+        return g;
+    }
+
+    private static UIElement CreateLogoMark(double size)
+    {
+        var canvas = new Canvas { Width = 512, Height = 512 };
+        canvas.Children.Add(new System.Windows.Shapes.Path { Data = LogoInnerArch, Fill = Brushes.White });
+        canvas.Children.Add(new System.Windows.Shapes.Path { Data = LogoOuterLeftArch, Fill = Brushes.White });
+        canvas.Children.Add(new System.Windows.Shapes.Path { Data = LogoOuterRightArch, Fill = Brushes.White });
+        return new Viewbox {
+            Width = size, Height = size, Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            Child = canvas
+        };
+    }
+
     private static ImageSource CreateBrandIcon()
     {
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen()) {
-            var grad = new LinearGradientBrush(ColorFrom("#6366F1"), ColorFrom("#8B5CF6"), 45);
-            dc.DrawRoundedRectangle(grad, null, new Rect(4, 4, 56, 56), 14, 14);
-            var pen = new Pen(Brushes.White, 4.5);
-            dc.DrawEllipse(null, pen, new Point(32, 32), 14, 14);
-            dc.DrawEllipse(Brushes.White, null, new Point(32, 32), 4.5, 4.5);
+            dc.PushTransform(new ScaleTransform(64.0 / 512.0, 64.0 / 512.0));
+            dc.DrawRoundedRectangle(Brushes.Black, null, new Rect(0, 0, 512, 512), 96, 96);
+            dc.DrawGeometry(Brushes.White, null, LogoInnerArch);
+            dc.DrawGeometry(Brushes.White, null, LogoOuterLeftArch);
+            dc.DrawGeometry(Brushes.White, null, LogoOuterRightArch);
+            dc.Pop();
         }
         var bmp = new RenderTargetBitmap(64, 64, 96, 96, PixelFormats.Pbgra32);
         bmp.Render(visual);
@@ -1887,6 +1984,8 @@ internal sealed class OrchestraWindow : Window
 
     private sealed class ProviderBadge
     {
+        public bool? Installed;
+        public Button Action;
         public Ellipse Dot;
         public TextBlock Subtitle;
         public SolidColorBrush BrandBrush;

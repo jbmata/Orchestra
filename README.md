@@ -20,6 +20,10 @@ ejecutar y cancelar tareas, generar y ejecutar planes aislados, lanzar varias co
 paralelo con un mapa en vivo (grafo y carriles por agente), consultar sesiones y memoria,
 y validar proyectos Rust. Guía y requisitos: [Interfaz de Windows](Vault/Referencias/Interfaz-Windows.md).
 
+Si falta un proveedor, su tarjeta muestra **Instalar**. Mantén `Install-Provider.ps1` junto
+al lanzador: descarga el instalador oficial, comprueba la CLI y vuelve a detectarla.
+Después pulsa **Login**. Gemini requiere Node.js; se instala con WinGet si hace falta.
+
 Pruebas de la interfaz con procesos simulados: `./desktop/test.ps1`.
 
 ## Uso de la CLI

@@ -20,7 +20,7 @@ _Última revisión: 2026-11-25_
 | `crates/runtime` | `OrchestraRuntime`, motor de debate multiagente **Ágora** (`agora.rs`) y tests de integración end-to-end | [[Arquitectura]], [[2026-11-25-modo-agora-debate-multiagente]] |
 | `crates/cli` | Binario `orchestra` (`detect`, `auth`, `route`, `run`, `agora`, `parallel`, `plan`, `run-plan`, `validate`, `worktree`, `memory`, `sessions`) | `README.md` |
 | `.cargo/` | Configuración de compilación para target `x86_64-pc-windows-gnu` autocontenido | [[cli-proveedores-y-codex]] |
-| `desktop/` | Interfaz de escritorio nativa WPF (.NET 4.x, tema oscuro), con mapa en vivo de planes y conversaciones en paralelo (`PlanMapView.cs`), compilación y pruebas automáticas; invoca la CLI Rust | [[Interfaz-Windows]], [[2026-11-25-interfaz-wpf-profesional-windows]] |
+| `desktop/` | Interfaz WPF, mapa en vivo (`PlanMapView.cs`), instalación oficial de proveedores (`Install-Provider.ps1`), compilación y pruebas automáticas (`GuiTests.cs`, `Test-Installers.ps1`); invoca la CLI Rust | [[Interfaz-Windows]], [[2026-11-25-interfaz-wpf-profesional-windows]], [[2026-11-25-instalacion-cli-desde-gui]] |
 | `dist/Orchestra/` | Paquete local generado e ignorado por Git: GUI, CLI y avisos de licencia | [[Interfaz-Windows]] |
 | `Vault/` | Documentación técnica, arquitectura, decisiones, estado, pendientes, referencias y diario (Obsidian) | [[Index]] |
 | `.git/` | Historial Git local en `main`, sin remoto; código, tests y Vault versionados. Datos de ejecución y compilados excluidos mediante `.gitignore` | [[Estado]] |
