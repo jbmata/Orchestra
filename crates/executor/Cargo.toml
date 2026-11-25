@@ -1,0 +1,35 @@
+[package]
+name = "orchestra-executor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+which = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# Same lints as the workspace, except `unsafe_code`: `deny` instead of `forbid`, so that only
+# the `process_tree::windows_job` module (Win32 Job Objects) can opt in with `#[allow]`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+needless_borrow = "deny"
+redundant_clone = "deny"
+uninlined_format_args = "deny"

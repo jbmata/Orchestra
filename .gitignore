@@ -1,0 +1,11 @@
+/target
+/dist
+/reference
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.local.*
+.orchestra/

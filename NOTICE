@@ -1,0 +1,20 @@
+Orchestra — Local Multi-Agent AI Orchestrator
+Copyright 2026 Orchestra Contributors
+
+This project incorporates code and architectural patterns derived from OpenAI Codex
+(https://github.com/openai/codex), pinned at commit:
+  ebd0765aafa255d63ebf690ebdffe0164dc14a0c (2026-11-25)
+
+OpenAI Codex is licensed under the Apache License, Version 2.0:
+  OpenAI Codex
+  Copyright 2025 OpenAI
+
+Specifically, components in `crates/executor` (cancellation utilities `OrCancelExt`,
+exponential backoff with jitter, and Windows `CREATE_NO_WINDOW` background command
+construction) are adapted from `codex-rs/async-utils` and `codex-rs/utils/process`
+under the terms of the Apache License, Version 2.0.
+
+Process-tree containment in `crates/executor/src/process_tree.rs` (Windows Job Object with
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, Unix process groups) follows the approach of
+`codex-rs/utils/pty`. The `codex app-server` client in `crates/agent-codex/src/app_server.rs`
+implements the wire protocol defined in `codex-rs/app-server-protocol`.

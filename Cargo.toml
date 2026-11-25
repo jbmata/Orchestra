@@ -1,0 +1,66 @@
+[workspace]
+members = [
+    "crates/events",
+    "crates/agent-api",
+    "crates/executor",
+    "crates/agent-codex",
+    "crates/agent-claude",
+    "crates/agent-gemini",
+    "crates/planner",
+    "crates/router",
+    "crates/scheduler",
+    "crates/sandbox",
+    "crates/validator",
+    "crates/memory",
+    "crates/sessions",
+    "crates/runtime",
+    "crates/cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+orchestra-events = { path = "crates/events" }
+orchestra-agent-api = { path = "crates/agent-api" }
+orchestra-executor = { path = "crates/executor" }
+orchestra-agent-codex = { path = "crates/agent-codex" }
+orchestra-agent-claude = { path = "crates/agent-claude" }
+orchestra-agent-gemini = { path = "crates/agent-gemini" }
+orchestra-planner = { path = "crates/planner" }
+orchestra-router = { path = "crates/router" }
+orchestra-scheduler = { path = "crates/scheduler" }
+orchestra-sandbox = { path = "crates/sandbox" }
+orchestra-validator = { path = "crates/validator" }
+orchestra-memory = { path = "crates/memory" }
+orchestra-sessions = { path = "crates/sessions" }
+orchestra-runtime = { path = "crates/runtime" }
+
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+which = "8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+needless_borrow = "deny"
+redundant_clone = "deny"
+uninlined_format_args = "deny"

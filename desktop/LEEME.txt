@@ -1,0 +1,44 @@
+ORCHESTRA — INTERFAZ DE ESCRITORIO PARA WINDOWS
+
+Abre Orchestra-Desktop.exe. Mantén orchestra.exe en la misma carpeta.
+La interfaz usa WPF nativo de Windows (.NET Framework 4.x) con barra de título oscura
+y selector nativo de carpetas; el motor multiagente sigue siendo 100 % Rust.
+
+PRIMERA PRUEBA
+1. Pulsa Examinar y elige una copia de prueba de tu proyecto.
+2. Pulsa Detectar agentes. Los CLI oficiales deben estar instalados en PATH.
+3. Si hace falta, selecciona el proveedor y pulsa Iniciar sesión.
+   Completa su flujo oficial en la terminal y vuelve a detectar.
+4. Mantén Solo lectura y ejecuta la tarea inicial para comprobar la respuesta.
+5. Consulta Registro si hay un error. Cancelar detiene el proceso y sus descendientes.
+
+PRUEBAS MULTIAGENTE
+Ágora lanza un debate multiagente en modo solo lectura con todos los proveedores
+disponibles: ronda 1 (posturas independientes), ronda 2 (réplica y debate cruzado)
+y síntesis final del moderador (si eliges un proveedor arriba, actúa como moderador
+preferido).
+Planificar muestra las tareas y sus criterios de aceptación sin ejecutarlas.
+Ejecutar plan ejecuta el último plan revisado en worktrees separados, con dos
+tareas simultáneas y un reintento. La carpeta debe ser un repositorio Git con
+un commit. Selecciona Permitir cambios para tareas que deban editar archivos.
+Los cambios quedan en .orchestra/worktrees para revisión; no se fusionan solos.
+Las tareas tienen un límite de cinco minutos. La selección de permisos se
+aplica a todas las tareas, pero no equivale a un sandbox OS uniforme.
+
+Conversaciones en paralelo: escribe una conversación por línea y pulsa Lanzar en
+paralelo. Orchestra elige el mejor agente para cada una, con un máximo por
+proveedor (selector Máx. por proveedor). El mapa en vivo tiene dos pestañas:
+Grafo (un nodo por conversación o tarea, con su estado y agente) y Carriles por
+agente (una fila por proveedor sobre una línea de tiempo). Pulsa cualquier
+elemento para ver su salida en vivo a la derecha. Al terminar aparece un aviso
+con el resultado. Ejecutar plan usa el mismo mapa, con flechas de dependencia.
+
+Sesiones y Memoria consultan los datos de la carpeta seleccionada.
+Validar Rust ejecuta cargo check, cargo test y cargo clippy: necesita Rust y
+el toolchain stable-x86_64-pc-windows-gnu, además de Cargo.toml en el proyecto.
+
+La GUI no instala ni autentica proveedores automáticamente. No pide API keys.
+Cancelar cierra el proceso CLI completo; un turno incompleto no se registra.
+
+Las pruebas automáticas usan procesos simulados. Para validar las integraciones
+reales necesitas los CLI oficiales instalados y sus sesiones iniciadas.
