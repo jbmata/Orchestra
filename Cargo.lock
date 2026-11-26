@@ -474,6 +474,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "orchestra-agent-antigravity"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "orchestra-agent-api",
+ "orchestra-events",
+ "orchestra-executor",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "orchestra-agent-api"
 version = "0.1.0"
 dependencies = [
@@ -543,6 +559,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "orchestra-app-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures",
+ "orchestra-agent-api",
+ "orchestra-agent-codex",
+ "orchestra-events",
+ "orchestra-protocol",
+ "orchestra-router",
+ "orchestra-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "orchestra-cli"
 version = "0.1.0"
 dependencies = [
@@ -592,6 +628,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "orchestra-latex-engine"
+version = "0.1.0"
+dependencies = [
+ "orchestra-executor",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "orchestra-memory"
 version = "0.1.0"
 dependencies = [
@@ -619,6 +668,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orchestra-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
 name = "orchestra-router"
 version = "0.1.0"
 dependencies = [
@@ -638,6 +696,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "futures",
+ "orchestra-agent-antigravity",
  "orchestra-agent-api",
  "orchestra-agent-claude",
  "orchestra-agent-codex",
@@ -1010,6 +1069,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "termcolor"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1180,6 +1248,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts-rs"
+version = "12.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "756050066659291d47a554a9f558125db17428b073c5ffce1daf5dcb0f7231d8"
+dependencies = [
+ "thiserror",
+ "ts-rs-macros",
+]
+
+[[package]]
+name = "ts-rs-macros"
+version = "12.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38d90eea51bc7988ef9e674bf80a85ba6804739e535e9cab48e4bb34a8b652aa"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "termcolor",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1275,6 +1365,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae2f2b2b816647a1cab1acc91f5bd20812d53cb344382635ec2181940c8034f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

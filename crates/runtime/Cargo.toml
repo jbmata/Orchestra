@@ -7,10 +7,10 @@ license.workspace = true
 [dependencies]
 chrono = { workspace = true }
 futures = { workspace = true }
+orchestra-agent-antigravity = { workspace = true }
 orchestra-agent-api = { workspace = true }
 orchestra-agent-claude = { workspace = true }
 orchestra-agent-codex = { workspace = true }
-orchestra-agent-gemini = { workspace = true }
 orchestra-events = { workspace = true }
 orchestra-memory = { workspace = true }
 orchestra-planner = { workspace = true }
@@ -28,6 +28,8 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
+# Unused by the app; its mocks still exercise the engine in the integration tests.
+orchestra-agent-gemini = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

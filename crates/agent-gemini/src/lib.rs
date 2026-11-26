@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use orchestra_agent_api::{
     AgentBackend, AgentCapabilities, AgentError, AuthStatus, CliAvailability, CreateSessionRequest,
     LoginInstruction, SandboxPolicy, SessionHandle, TaskEventSender, TaskExecutionRequest,
-    TaskExecutionResult, detect_auth_failure, detect_rate_limit,
+    TaskExecutionResult, detect_auth_failure, detect_rate_limit, strip_ansi,
 };
 use orchestra_events::{AgentEvent, AgentKind, ExecutionState, TokenUsage, ToolStatus};
 use orchestra_executor::{
@@ -25,7 +25,14 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Default)]
 pub struct GeminiAdapter {
     binary_override: Option<PathBuf>,
+    /// Pass `--skip-trust`: Gemini treats the task folder as trusted and loads its `.gemini/`
+    /// settings. Off unless the user enables it, because a repository's settings can start MCP
+    /// servers or tool commands.
+    trust_workspace: bool,
 }
+
+/// Option name users see in the CLI; mentioned in error messages.
+pub const TRUST_OPTION_HINT: &str = "--gemini-trust-workspace";
 
 impl GeminiAdapter {
     pub fn new() -> Self {
@@ -35,7 +42,27 @@ impl GeminiAdapter {
     pub fn with_binary(path: PathBuf) -> Self {
         Self {
             binary_override: Some(path),
+            ..Self::default()
         }
+    }
+
+    /// Let Gemini run in folders it does not trust yet (`--skip-trust`), for this adapter's runs.
+    pub fn with_trusted_workspace(mut self, trust: bool) -> Self {
+        self.trust_workspace = trust;
+        self
+    }
+
+    pub fn trusts_workspace(&self) -> bool {
+        self.trust_workspace
+    }
+
+    /// Arguments for this adapter instance, including `--skip-trust` when enabled.
+    pub fn exec_args(&self, request: &TaskExecutionRequest) -> Vec<String> {
+        let mut args = Self::build_exec_args(request);
+        if self.trust_workspace {
+            args.push("--skip-trust".to_string());
+        }
+        args
     }
 
     fn resolve_exe(&self) -> Option<PathBuf> {
@@ -237,9 +264,18 @@ impl AgentBackend for GeminiAdapter {
 
             let mut spec = ProcessSpec::new(
                 program,
-                Self::build_exec_args(&request),
+                self.exec_args(&request),
                 request.working_dir.clone(),
             );
+            // Default to Google OAuth / Code Assist (personal account, no API key) when
+            // running non-interactively unless the user already configured another auth env var.
+            if std::env::var_os("GEMINI_API_KEY").is_none()
+                && std::env::var_os("GOOGLE_GENAI_USE_VERTEXAI").is_none()
+                && std::env::var_os("GOOGLE_GENAI_USE_GCA").is_none()
+            {
+                spec.env_set
+                    .insert("GOOGLE_GENAI_USE_GCA".to_string(), "true".to_string());
+            }
             if request.prompt.contains('\n') || request.prompt.contains('\r') {
                 spec.stdin_payload = Some(request.prompt.clone());
             }
@@ -254,6 +290,7 @@ impl AgentBackend for GeminiAdapter {
             let mut usage: Option<TokenUsage> = None;
             let mut rate_limit_msg: Option<String> = None;
             let mut auth_failed = false;
+            let mut untrusted = false;
             let mut fatal_error: Option<String> = None;
             let mut last_error: Option<String> = None;
 
@@ -261,6 +298,9 @@ impl AgentBackend for GeminiAdapter {
                 while let Some(chunk) = line_rx.recv().await {
                     match chunk {
                         StreamLine::Stdout(line) => {
+                            if is_untrusted_workspace_error(&line) {
+                                untrusted = true;
+                            }
                             for ev in parse_gemini_jsonl_line(&line) {
                                 match &ev {
                                     AgentEvent::SessionStarted {
@@ -296,6 +336,9 @@ impl AgentBackend for GeminiAdapter {
                             }
                         }
                         StreamLine::Stderr(stderr_line) => {
+                            if is_untrusted_workspace_error(&stderr_line) {
+                                untrusted = true;
+                            }
                             if let Some(msg) = detect_rate_limit(&stderr_line) {
                                 rate_limit_msg = Some(msg.clone());
                                 event_tx
@@ -345,6 +388,17 @@ impl AgentBackend for GeminiAdapter {
 
             consume_res?;
 
+            if untrusted {
+                let _ = event_tx.try_send(AgentEvent::ExecutionStateChanged {
+                    state: ExecutionState::Failed,
+                });
+                return Err(AgentError::ExecutionFailed {
+                    agent: AgentKind::Gemini,
+                    exit_code: Some(output.exit_code),
+                    message: untrusted_workspace_message(&request.working_dir),
+                });
+            }
+
             if let Some(msg) = rate_limit_msg {
                 event_tx
                     .send(AgentEvent::ExecutionStateChanged {
@@ -390,11 +444,7 @@ impl AgentBackend for GeminiAdapter {
             if output.exit_code != 0 {
                 let msg = last_error
                     .or_else(|| {
-                        if output.stderr_lines.is_empty() {
-                            None
-                        } else {
-                            Some(output.stderr_lines.join("\n"))
-                        }
+                        meaningful_stderr(&output.stderr_lines)
                     })
                     .unwrap_or_else(|| "gemini CLI exited with non-zero status".to_string());
                 event_tx
@@ -428,6 +478,47 @@ impl AgentBackend for GeminiAdapter {
             })
         })
     }
+}
+
+/// Gemini CLI start-up notices that are not errors and would hide the real cause.
+const STDERR_NOISE: &[&str] = &[
+    "warning: true color",
+    "ripgrep is not available",
+    "loaded cached credentials",
+];
+
+/// Stderr without colour codes and start-up notices, or `None` if nothing meaningful is left.
+pub fn meaningful_stderr(lines: &[String]) -> Option<String> {
+    let kept: Vec<String> = lines
+        .iter()
+        .map(|line| strip_ansi(line).trim().to_string())
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !line.is_empty() && !STDERR_NOISE.iter().any(|noise| lower.starts_with(noise))
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("\n"))
+    }
+}
+
+/// Whether Gemini refused to run because the folder is not trusted (headless trust check).
+pub fn is_untrusted_workspace_error(text: &str) -> bool {
+    let lower = strip_ansi(text).to_ascii_lowercase();
+    lower.contains("not running in a trusted directory")
+        || (lower.contains("trusted") && lower.contains("--skip-trust"))
+}
+
+fn untrusted_workspace_message(dir: &std::path::Path) -> String {
+    format!(
+        "Gemini CLI does not trust the folder {}. Trusting it lets Gemini load that \
+         repository's .gemini settings (including MCP servers). If you trust it, enable \
+         \"Trust this folder\" for Gemini in the desktop app or pass {TRUST_OPTION_HINT}; or open \
+         `gemini` in that folder once and accept the trust prompt.",
+        dir.display()
+    )
 }
 
 /// Pure parser that normalizes one JSONL line emitted by `gemini -p --output-format stream-json`.
@@ -625,6 +716,35 @@ fn emit_error_events(message: String, fatal: bool) -> Vec<AgentEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_startup_notices_from_error_output() {
+        let lines = vec![
+            "Warning: True color (24-bit) support not detected. Using a terminal with true color enabled will result in a better visual experience.".to_string(),
+            "Ripgrep is not available. Falling back to GrepTool.".to_string(),
+            "\u{1b}[31mAn unexpected critical error occurred: This client is no longer supported\u{1b}[0m".to_string(),
+        ];
+        assert_eq!(
+            meaningful_stderr(&lines).as_deref(),
+            Some("An unexpected critical error occurred: This client is no longer supported")
+        );
+        assert_eq!(meaningful_stderr(&lines[..2]), None);
+    }
+
+    #[test]
+    fn adds_skip_trust_only_when_enabled() {
+        let req = TaskExecutionRequest::new("hi", PathBuf::from("/repo"));
+        assert!(!GeminiAdapter::new().exec_args(&req).contains(&"--skip-trust".to_string()));
+        let trusted = GeminiAdapter::new().with_trusted_workspace(true);
+        assert!(trusted.exec_args(&req).contains(&"--skip-trust".to_string()));
+    }
+
+    #[test]
+    fn recognizes_untrusted_workspace_error_with_ansi_colors() {
+        let raw = "\u{1b}[31mGemini CLI is not running in a trusted directory. To proceed, either use `--skip-trust`, set the `GEMINI_CLI_TRUST_WORKSPACE=true` environment variable, or trust this directory in interactive mode.\u{1b}[0m";
+        assert!(is_untrusted_workspace_error(raw));
+        assert!(!is_untrusted_workspace_error("rate limit exceeded"));
+    }
 
     #[test]
     fn builds_headless_stream_json_and_resume_args() {

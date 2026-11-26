@@ -8,7 +8,7 @@
 
 ## 1. Resumen Ejecutivo
 
-**Orchestra** es un orquestador multiagente local escrito en Rust, independiente del proveedor de IA, diseñado para coordinar ejecutables CLI oficiales autenticados del usuario (**OpenAI Codex CLI**, **Anthropic Claude Code CLI**, **Google Gemini CLI** y futuros agentes/modelos locales) sin API keys ni clientes directos de inferencia.
+**Orchestra** es un orquestador multiagente local escrito en Rust, independiente del proveedor de IA, diseñado para coordinar ejecutables CLI oficiales autenticados del usuario (**OpenAI Codex CLI**, **Anthropic Claude Code CLI**, **Google Antigravity CLI** y futuros agentes/modelos locales; Gemini CLI se retiró de la app, véase [[2026-11-25-gemini-fuera-de-la-app]]) sin API keys ni clientes directos de inferencia.
 
 Tras analizar el código fuente real de `openai/codex` (`codex-rs/`, compuesto por **177 crates** en Rust edition 2024):
 
@@ -74,8 +74,9 @@ Tras analizar el código fuente real de `openai/codex` (`codex-rs/`, compuesto p
 ```mermaid
 flowchart TD
     CLI["orchestra-cli (CLI de prueba / Fase 1)"] --> RT["orchestra-runtime"]
-    VSC["Extensión VS Code (Fase 3 / JSON-RPC stdio)"] -.-> AS["app-server (Fase 2-3)"]
-    AS -.-> RT
+    IDE["IDE de escritorio WPF"] --> CLI
+    VSC["Extensión VS Code · panel web compartido"] --> AS["app-server · JSON-RPC stdio v1"]
+    AS --> RT
 
     subgraph Core["Núcleo del Orquestador (Fase 1)"]
         RT --> RTR["orchestra-router (Puntuación ponderada determinista)"]
@@ -87,7 +88,7 @@ flowchart TD
     subgraph Adapters["Adaptadores de Agentes (Fase 1)"]
         API --> ACX["orchestra-agent-codex"]
         API --> ACL["orchestra-agent-claude"]
-        API --> AGM["orchestra-agent-gemini"]
+        API --> AGM["orchestra-agent-antigravity"]
         ACX --> EXE["orchestra-executor (Subprocesos, cancelación, JSONL)"]
         ACL --> EXE
         AGM --> EXE
@@ -96,7 +97,7 @@ flowchart TD
     subgraph External["Binarios Oficiales Autenticados"]
         EXE --> B1["codex"]
         EXE --> B2["claude"]
-        EXE --> B3["gemini"]
+        EXE --> B3["agy"]
     end
 
     subgraph Future["Subsistemas Fase 2+"]
@@ -104,10 +105,22 @@ flowchart TD
         SCH["scheduler (DAG Tokio)"] -.-> RT
         SBX["sandbox (Worktrees + OS + execpolicy)"] -.-> EXE
         VAL["validator (Tests / Build / Diff)"] -.-> RT
-        CAJ["cajal-adapter (MCP rmcp)"] -.-> RT
-        TEX["latex-engine (Tectonic / latexmk)"] -.-> RT
+        MEM["memory · MarkdownMemoryStore"] --> RT
     end
 ```
 
 ### Dependencias seleccionadas
-`tokio`, `tokio-util`, `futures`, `serde`, `serde_json`, `toml`, `thiserror`, `chrono`, `uuid`, `which`, `clap`, `tracing`, `tracing-subscriber`, `rand`, y `tempfile` (dev). Véase [[Limitaciones]] y [[Estructura]].
+
+La integración documental se retiró temporalmente el 2026-11-26 por petición del usuario: [[2026-11-26-retirada-temporal-latex]]. El código del editor y `latex-engine` se conservan sin uso desde la app; el comando `latex` y el auxiliar PDF ya no se distribuyen. La primera extensión y el servidor JSON-RPC ya están implementados; el IDE que aloje el panel compartido sigue pendiente.
+
+### Motor y panel compartidos — implementación inicial 2026-11-26
+
+**Comprobado**: el usuario aceptó la estructura para desarrollar primero la extensión y después el IDE. `orchestra-runtime` se reutiliza mediante `crates/app-server` (binario `orchestra-server`); `crates/protocol` genera los tipos TS con `ts-rs`; `ui/` contiene el panel web independiente del editor y `vscode-extension/` el cliente/puente VS Code. El `app_server.rs` de `agent-codex` sigue siendo otro componente: el cliente del protocolo de Codex, no el servidor de Orchestra. Decisión: [[2026-11-26-motor-compartido-extension-ide]].
+
+El primer contrato admite inicialización versionada, detección, tarea individual en modo solo lectura, streaming y cancelación. El servidor fija el proyecto, los permisos y el timeout y admite una ejecución activa por conexión. Los límites de entrada se validan en Rust. El detalle del contrato se mantiene en `crates/protocol/README.md`; compilación, instalación y límites del VSIX en `vscode-extension/README.md`.
+
+La interfaz WPF existente permanece disponible y usa la CLI. Sus controles C# no se insertan en la webview; el IDE futuro podrá alojar el mismo panel web con otro adaptador. No se ha elegido un framework de escritorio. El panel de esta primera entrega todavía no integra sesiones reanudables, planes/mapa ni Ágora, ni acciones de abrir archivos/diffs/selecciones. Compartir código y datos no implica compartir una ejecución activa ni coordinar escrituras entre procesos. El daemon multicliente queda aplazado.
+
+**Fuente externa** (documentación oficial consultada 2026-11-26): [Webview API](https://code.visualstudio.com/api/extension-guides/webview) permite paneles web y comunicación con la extensión mediante mensajes; [Extension Host](https://code.visualstudio.com/api/advanced-topics/extension-host) distingue hosts Node.js locales/remotos y el host navegador. La propuesta inicial se dirige a VS Code de escritorio con acceso al binario Rust, sin afirmar compatibilidad con `vscode.dev` sin backend. [Tauri](https://v2.tauri.app/start/) confirma que una aplicación de escritorio puede combinar frontend web y lógica Rust; se cita como posibilidad técnica, no como elección adoptada.
+
+`tokio`, `tokio-util`, `futures`, `serde`, `serde_json`, `toml`, `thiserror`, `chrono`, `uuid`, `which`, `clap`, `ts-rs` (contrato), `tracing`, `tracing-subscriber`, `rand`, y `tempfile` (dev). Véase [[Limitaciones]] y [[Estructura]].

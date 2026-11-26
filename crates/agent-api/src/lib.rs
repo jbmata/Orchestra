@@ -495,6 +495,47 @@ pub trait AgentBackend: Send + Sync {
 // Compile-time check that `AgentBackend` remains object-safe.
 const _: Option<&dyn AgentBackend> = None;
 
+/// Remove ANSI terminal escape sequences (colors, cursor moves) from CLI output so error
+/// messages read cleanly in logs and in the GUI.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            // CSI: ESC [ parameters... final byte in '@'..='~'
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ESC ] ... terminated by BEL or ESC \
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\u{7}' {
+                        break;
+                    }
+                    if n == '\u{1b}' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
 /// Heuristic detector for provider rate-limit / quota exhaustion messages.
 pub fn detect_rate_limit(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
@@ -557,6 +598,13 @@ mod tests {
         let events = TaskEventSender::new(tx, AgentKind::Codex, cancel, None);
         let result = events.send(AgentEvent::TurnStarted).await;
         assert!(matches!(result, Err(AgentError::Cancelled { .. })));
+    }
+
+    #[test]
+    fn strips_ansi_color_and_osc_sequences() {
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m text"), "red text");
+        assert_eq!(strip_ansi("\u{1b}]8;;https://x\u{7}link\u{1b}]8;;\u{7}"), "link");
+        assert_eq!(strip_ansi("plain"), "plain");
     }
 
     #[test]

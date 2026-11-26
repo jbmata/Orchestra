@@ -1,0 +1,44 @@
+{
+  "name": "orchestra-local",
+  "displayName": "Orchestra",
+  "description": "Agentes CLI locales coordinados por el motor Rust de Orchestra.",
+  "version": "0.1.0",
+  "publisher": "orchestra-local",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.100.0" },
+  "categories": ["Other"],
+  "main": "./out/vscode-extension/src/extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "contributes": {
+    "commands": [{ "command": "orchestra.open", "title": "Orchestra: Abrir panel" }],
+    "configuration": {
+      "title": "Orchestra",
+      "properties": {
+        "orchestra.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Ruta absoluta a orchestra-server. Vacío usa el binario incluido en la extensión."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "generate": "node scripts/generate-protocol.mjs",
+    "compile": "tsc -p . && tsc -p ../ui && node scripts/copy-ui.mjs",
+    "test": "npm run compile && node --test test/*.test.cjs",
+    "prepare-server": "node scripts/prepare-server.mjs",
+    "vscode:prepublish": "npm run compile",
+    "package": "npm run generate && npm run prepare-server && vsce package --target win32-x64 --allow-missing-repository --out ../dist/orchestra-local.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.100.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "~5.9.3"
+  }
+}

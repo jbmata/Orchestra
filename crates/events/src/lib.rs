@@ -15,6 +15,8 @@ pub enum AgentKind {
     Codex,
     Claude,
     Gemini,
+    /// Google Antigravity CLI (`agy`).
+    Antigravity,
     Custom(String),
 }
 
@@ -24,6 +26,7 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -44,6 +47,7 @@ impl FromStr for AgentKind {
             "codex" | "openai" | "openai-codex" => Self::Codex,
             "claude" | "claude-code" | "anthropic" => Self::Claude,
             "gemini" | "gemini-cli" | "google" => Self::Gemini,
+            "antigravity" | "antigravity-cli" | "agy" => Self::Antigravity,
             _ => Self::Custom(normalized),
         })
     }
@@ -277,6 +281,8 @@ mod tests {
             AgentKind::Claude
         );
         assert_eq!("gemini".parse::<AgentKind>().unwrap(), AgentKind::Gemini);
+        assert_eq!("agy".parse::<AgentKind>().unwrap(), AgentKind::Antigravity);
+        assert_eq!(AgentKind::Antigravity.to_string(), "antigravity");
         assert_eq!(
             "ollama".parse::<AgentKind>().unwrap(),
             AgentKind::Custom("ollama".to_string())

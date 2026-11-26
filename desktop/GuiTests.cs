@@ -28,7 +28,13 @@ internal static class GuiTests
             Console.WriteLine("installer ready"); Console.Out.Flush();
             if (mode == "slow") Thread.Sleep(15000);
             if (mode == "fail") { Console.Error.WriteLine("installer failed"); return 7; }
-            if (mode != "missing") File.WriteAllText(Path.Combine(args[2], "gemini-installed"), "yes");
+            if (mode != "missing") File.WriteAllText(Path.Combine(args[2], "antigravity-installed"), "yes");
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "--login-provider") {
+            Console.WriteLine("Open https://auth.example.com/device to sign in.");
+            Console.Out.Flush();
+            File.WriteAllText(Path.Combine(args[2], "codex-logged-in"), "yes");
             return 0;
         }
         if (args.Length > 0 && args[0] == "--storage-dir") return Fixture(args);
@@ -45,12 +51,15 @@ internal static class GuiTests
 
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
-            var window = new OrchestraWindow(executable, root, false, key =>
-                new ProcessStartInfo(executable, "--install-provider " + key + " " + OrchestraDesktop.Quote(root)));
+            var window = new OrchestraWindow(executable, root, false,
+                key => new ProcessStartInfo(executable, "--install-provider " + key + " " + OrchestraDesktop.Quote(root)),
+                key => new ProcessStartInfo(executable, "--login-provider " + key + " " + OrchestraDesktop.Quote(root)));
             window.Loaded += async delegate {
                 try { await TestWindow(window); }
                 catch (Exception error) { failures++; Console.Error.WriteLine(error); }
-                finally { window.Close(); }
+                finally {
+                    window.Close();
+                }
             };
             app.Run(window);
         } catch (Exception error) {
@@ -91,6 +100,9 @@ internal static class GuiTests
         string resolved = OrchestraDesktop.ResolveDefaultWorkspace(distPath, distPath);
         Check(String.Equals(Path.GetFullPath(resolved), Path.GetFullPath(Environment.CurrentDirectory), StringComparison.OrdinalIgnoreCase),
             "Launching from dist/Orchestra defaults workspace to parent project root");
+        resolved = OrchestraDesktop.ResolveDefaultWorkspace(@"C:\Program Files\WindowsApps\host\app", distPath);
+        Check(String.Equals(Path.GetFullPath(resolved), Path.GetFullPath(Environment.CurrentDirectory), StringComparison.OrdinalIgnoreCase),
+            "Launching from a protected host folder still uses the project next to dist");
     }
 
     private static async Task TestWindow(OrchestraWindow window)
@@ -99,9 +111,13 @@ internal static class GuiTests
         await window.CurrentOperation;
         Check(window.OutputText.Contains("Sesión iniciada") && window.OutputText.Contains("No instalado"),
             "Detection shows installed providers and authentication");
-        Check(window.ProviderActionText("gemini") == "Instalar" && window.ProviderActionText("codex") == "Login",
+        Check(window.ProviderActionText("antigravity") == "Instalar", "Antigravity appears as a provider and offers Install when missing");
+        Check(window.ProviderActionText("codex") == "Login",
             "Missing providers offer Install and installed providers offer Login");
+        Check(!window.HasProviderCard("gemini") && window.HasProviderCard("antigravity"),
+            "Gemini is no longer shown as a provider");
         await TestInstallation(window);
+        await TestModalLoginAndUnknownAuthStatus(window);
 
         string prompt = "Una tarea con \"comillas\", & caracteres\nsegunda línea y ruta C:\\final\\";
         window.SwitchMode(WorkspaceMode.Run);
@@ -113,6 +129,18 @@ internal static class GuiTests
             "Run preserves prompt and displays streamed text without duplication");
         Check(window.LogText.Contains("fixture diagnostic"),
             "Provider diagnostics remain visible in Registro");
+        Check(window.ActiveSessionId == "11111111-1111-1111-1111-111111111111",
+            "Run captures and retains active session_id from streamed events");
+
+        window.PromptText = "segundo turno";
+        window.TriggerPrimaryAction();
+        await window.CurrentOperation;
+        Check(window.StatusText.StartsWith("Completado") && window.ActiveSessionId == "11111111-1111-1111-1111-111111111111",
+            "Follow-up turn in Ejecutar automatically reuses --session");
+
+        window.StartNewSession();
+        Check(window.ActiveSessionId == null,
+            "StartNewSession clears active session so the next run starts fresh");
 
         window.SwitchMode(WorkspaceMode.Plan);
         window.TriggerPrimaryAction();
@@ -157,6 +185,16 @@ internal static class GuiTests
         Check(window.OutputText.Contains("SESIONES DEL PROYECTO") && window.OutputText.Contains("Todavía no hay sesiones"),
             "Sessions handles an empty project");
 
+        string savedSessionMarker = Path.Combine(window.FolderPath, "saved-session");
+        File.WriteAllText(savedSessionMarker, "yes");
+        window.TriggerSessions();
+        await window.CurrentOperation;
+        Check(window.OutputText.Contains("Hola previo") && window.TriggerOpenSession("22222222-2222-2222-2222-222222222222")
+            && window.ActiveSessionId == "22222222-2222-2222-2222-222222222222" && window.OutputText.Contains("Respuesta previa"),
+            "Sessions allows opening and continuing a persisted session");
+        File.Delete(savedSessionMarker);
+        window.StartNewSession();
+
         window.SwitchMode(WorkspaceMode.Memory);
         window.TriggerMemory();
         await window.CurrentOperation;
@@ -185,6 +223,8 @@ internal static class GuiTests
         Check(window.PrimaryActionEnabled && !window.StopActionEnabled,
             "Controls recover after cancellation");
 
+        Check(!Enum.GetNames(typeof(WorkspaceMode)).Contains("Documents"), "Document editor is temporarily removed from navigation");
+
         // Final visual check in Ágora mode (captures full WPF high-DPI screenshot!)
         window.TriggerDetect();
         await window.CurrentOperation;
@@ -203,25 +243,29 @@ internal static class GuiTests
 
     private static void TestInstallerArguments()
     {
-        foreach (string provider in new[] { "codex", "claude", "gemini" }) {
+        foreach (string provider in new[] { "codex", "claude", "antigravity" }) {
             var info = OrchestraWindow.OfficialInstallerStartInfo(provider);
             Check(info.FileName.EndsWith(@"WindowsPowerShell\v1.0\powershell.exe") &&
                 info.Arguments.Contains("-File ") && info.Arguments.EndsWith("-Provider " + provider),
                 "Official installer uses a fixed PowerShell script for " + provider);
         }
         bool rejected = false;
-        try { OrchestraWindow.OfficialInstallerStartInfo("gemini & echo unsafe"); }
+        try { OrchestraWindow.OfficialInstallerStartInfo("antigravity & echo unsafe"); }
         catch (ArgumentException) { rejected = true; }
         Check(rejected, "Installer rejects unknown providers before launching commands");
+        rejected = false;
+        try { OrchestraWindow.OfficialInstallerStartInfo("gemini"); }
+        catch (ArgumentException) { rejected = true; }
+        Check(rejected, "Installer no longer offers Gemini");
     }
 
     private static async Task TestInstallation(OrchestraWindow window)
     {
         string mode = Path.Combine(window.FolderPath, "install-mode");
-        string marker = Path.Combine(window.FolderPath, "gemini-installed");
+        string marker = Path.Combine(window.FolderPath, "antigravity-installed");
         foreach (string failure in new[] { "fail", "missing", "slow" }) {
             File.WriteAllText(mode, failure);
-            window.TriggerInstall("gemini");
+            window.TriggerInstall("antigravity");
             if (failure == "slow") {
                 var deadline = DateTime.UtcNow.AddSeconds(5);
                 while (!window.LogText.Contains("installer ready") && DateTime.UtcNow < deadline) await Task.Delay(20);
@@ -230,20 +274,55 @@ internal static class GuiTests
                 await window.StopAsync();
             }
             await window.CurrentOperation;
-            Check(!File.Exists(marker) && window.ProviderActionText("gemini") == "Instalar" &&
+            Check(!File.Exists(marker) && window.ProviderActionText("antigravity") == "Instalar" &&
                 (failure == "fail" ? window.StatusText.StartsWith("Ha fallado") :
                 failure == "missing" ? window.StatusText.Contains("no se detecta") : window.StatusText.StartsWith("Cancelado")),
                 "Installation does not report success after " + failure);
         }
         File.Delete(mode);
-        window.TriggerInstall("gemini");
+        window.TriggerInstall("antigravity");
         await window.CurrentOperation;
-        Check(File.Exists(marker) && window.StatusText.StartsWith("Instalado: gemini") &&
-            window.ProviderActionText("gemini") == "Login" && window.LogText.Contains("installer ready"),
+        Check(File.Exists(marker) && window.StatusText.StartsWith("Instalado: antigravity") &&
+            window.ProviderActionText("antigravity") == "Login" && window.LogText.Contains("installer ready"),
             "Installation re-detects the provider, preserves its log and enables Login");
         File.Delete(marker);
         window.TriggerDetect();
         await window.CurrentOperation;
+    }
+
+    private static async Task TestModalLoginAndUnknownAuthStatus(OrchestraWindow window)
+    {
+        // Unknown auth status (Antigravity CLI) must NOT render as amber warning.
+        string agyMarker = Path.Combine(window.FolderPath, "antigravity-installed");
+        File.WriteAllText(agyMarker, "yes");
+        window.TriggerDetect();
+        await window.CurrentOperation;
+        var agyDot = window.ProviderDotColor("antigravity");
+        Check(agyDot == (Color)ColorConverter.ConvertFromString("#2563EB"),
+            "Unknown auth renders as neutral blue installed dot, not amber warning");
+        File.Delete(agyMarker);
+
+        // Reject unknown provider names in login command builder.
+        bool rejected = false;
+        try { OrchestraWindow.OfficialLoginStartInfo("codex & calc"); }
+        catch (ArgumentException) { rejected = true; }
+        Check(rejected, "Modal login rejects unknown provider names");
+        rejected = false;
+        try { OrchestraWindow.OfficialLoginStartInfo("gemini"); }
+        catch (ArgumentException) { rejected = true; }
+        Check(rejected, "Login no longer offers Gemini");
+
+        // Extract safe HTTPS/localhost URLs and reject unsafe schemes.
+        Check(ProviderLoginDialog.ExtractAuthUrl("Visit https://auth.example.com/login.") == "https://auth.example.com/login"
+            && ProviderLoginDialog.ExtractAuthUrl("file:///C:/Windows/cmd.exe") == null,
+            "Login dialog extracts only safe HTTPS/localhost auth URLs");
+
+        // Modal login runs with no console, extracts auth URL, closes on exit 0 and re-detects.
+        window.TriggerLogin("codex");
+        await window.CurrentOperation;
+        Check(window.LastLoginUrl == "https://auth.example.com/device"
+            && File.Exists(Path.Combine(window.FolderPath, "codex-logged-in")),
+            "Modal login completes without opening a console and re-runs detection");
     }
 
     private static void SaveVisualScreenshot(FrameworkElement element, string path)
@@ -262,12 +341,29 @@ internal static class GuiTests
         Console.OutputEncoding = new UTF8Encoding(false);
         string command = args[2];
         if (command == "detect") {
-            bool gemini = File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(args[1])), "gemini-installed"));
-            Console.WriteLine("[{\"agent\":\"codex\",\"display_name\":\"OpenAI Codex CLI\",\"availability\":{\"installed\":true,\"version\":\"0.114.0\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"claude\",\"display_name\":\"Claude Code\",\"availability\":{\"installed\":true,\"version\":\"2.1.12\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"gemini\",\"display_name\":\"Google Gemini CLI\",\"availability\":{\"installed\":" + (gemini ? "true" : "false") + "},\"auth\":{\"status\":\"unauthenticated\"}}]");
+            bool agy = File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(args[1])), "antigravity-installed"));
+            Console.WriteLine("[{\"agent\":\"codex\",\"display_name\":\"OpenAI Codex CLI\",\"availability\":{\"installed\":true,\"version\":\"0.114.0\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"claude\",\"display_name\":\"Claude Code\",\"availability\":{\"installed\":true,\"version\":\"2.1.12\"},\"auth\":{\"status\":\"authenticated\"}},{\"agent\":\"antigravity\",\"display_name\":\"Google Antigravity CLI\",\"availability\":{\"installed\":" + (agy ? "true" : "false") + "},\"auth\":{\"status\":\"" + (agy ? "unknown" : "unauthenticated") + "\"}}]");
             return 0;
         }
         if (command == "fail") { Console.Error.WriteLine("expected failure"); return 7; }
-        if (command == "sessions") { Console.WriteLine("[]"); return 0; }
+        if (command == "sessions") {
+            string project = Path.GetDirectoryName(Path.GetDirectoryName(args[1]));
+            if (File.Exists(Path.Combine(project, "saved-session"))) {
+                Console.WriteLine(Json.Serialize(new object[] {
+                    new {
+                        id = "22222222-2222-2222-2222-222222222222",
+                        working_dir = project,
+                        active_agent = "codex",
+                        turns = new object[] {
+                            new { agent = "codex", prompt = "Hola previo", response = "Respuesta previa" }
+                        }
+                    }
+                }));
+            } else {
+                Console.WriteLine("[]");
+            }
+            return 0;
+        }
         if (command == "memory") { Console.WriteLine("Memoria de prueba"); return 0; }
         if (command == "plan") { Console.WriteLine("{\"plan\":{\"goal\":\"Objetivo de prueba\",\"tasks\":[{\"id\":\"t1\",\"title\":\"Primera tarea\",\"description\":\"Revisar el módulo\",\"dependencies\":[],\"acceptance_criteria\":[\"Tests correctos\"]}]},\"warnings\":[]}"); return 0; }
         if (command == "agora") {
@@ -278,7 +374,7 @@ internal static class GuiTests
             Console.WriteLine(Json.Serialize(new {
                 proposal = proposal,
                 participants = new[] { "codex", "claude" },
-                skipped_agents = new[] { new { agent = "gemini", reason = "CLI not installed" } },
+                skipped_agents = new[] { new { agent = "antigravity", reason = "CLI not installed" } },
                 rounds = new object[] {
                     new { round = 1, kind = "opening", contributions = new object[] {
                         new { round = 1, agent = "codex", succeeded = true, response = "Favorable con cambios: SQLite con WAL ofrece lecturas rápidas y sin servidor externo, siempre que aislemos las escrituras por sesión." },
@@ -338,14 +434,17 @@ internal static class GuiTests
         if (command == "run") {
             int separator = Array.IndexOf(args, "--");
             string prompt = args[separator + 1];
+            int sessionIdx = Array.IndexOf(args, "--session");
+            string sessionId = sessionIdx >= 0 && sessionIdx + 1 < separator ? args[sessionIdx + 1] : "11111111-1111-1111-1111-111111111111";
+            if (prompt == "segundo turno" && (sessionIdx < 0 || sessionId != "11111111-1111-1111-1111-111111111111")) return 11;
             if (prompt == "slow") {
                 string project = Path.GetDirectoryName(Path.GetDirectoryName(args[1]));
                 Process.Start(new ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location,
                     "--late-marker " + OrchestraDesktop.Quote(Path.Combine(project, "late.txt"))) { UseShellExecute = false, CreateNoWindow = true });
             }
-            Event("text_delta", prompt == "slow" ? "ready" : prompt);
+            Event("text_delta", prompt == "slow" ? "ready" : prompt, sessionId);
             if (prompt == "slow") Thread.Sleep(15000);
-            Event("message_completed", prompt);
+            Event("message_completed", prompt, sessionId);
             Console.Error.WriteLine("fixture diagnostic");
             return 0;
         }
@@ -358,8 +457,8 @@ internal static class GuiTests
         Console.Out.Flush();
     }
 
-    private static void Event(string type, string text)
+    private static void Event(string type, string text, string sessionId)
     {
-        Console.WriteLine(Json.Serialize(new { agent = "codex", @event = new { type = type, text = text } }));
+        Console.WriteLine(Json.Serialize(new { agent = "codex", session_id = sessionId, @event = new { type = type, text = text } }));
     }
 }

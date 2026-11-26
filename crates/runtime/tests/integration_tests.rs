@@ -1199,7 +1199,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens"
 if "%~1"=="--version" (echo codex-cli 0.99.0-mock & exit /b 0)
 if "%~1"=="login" if "%~2"=="status" (echo Logged in using ChatGPT 1>&2 & exit /b 0)
 echo %* >> "{}"
-ping -n 2 127.0.0.1 >nul
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
 echo {{"type":"thread.started","thread_id":"codex-par"}}
 echo {{"type":"item.completed","item":{{"id":"m","type":"agent_message","text":"codex done"}}}}
 echo {{"type":"turn.completed","usage":{{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}}}
@@ -1220,7 +1220,7 @@ echo '{"type":"result","status":"success","stats":{"input_tokens":1,"output_toke
 "#;
     let win = r#"
 if "%~1"=="--version" (echo gemini 0.9.0-mock & exit /b 0)
-ping -n 2 127.0.0.1 >nul
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
 echo {"type":"init","session_id":"gemini-par","model":"gemini-2.5-pro"}
 echo {"type":"message","role":"assistant","content":"gemini done","delta":false}
 echo {"type":"result","status":"success","stats":{"input_tokens":1,"output_tokens":1,"duration_ms":1}}
@@ -1329,4 +1329,194 @@ async fn parallel_conversations_respect_per_agent_limit_and_stream_progress() {
     let args = fs::read_to_string(&codex_args).unwrap();
     assert!(args.contains("hola"), "{args}");
     assert!(!args.contains("Task ["), "{args}");
+}
+
+/// Gemini mock that, like Gemini CLI 0.71, refuses untrusted folders unless `--skip-trust` is passed.
+fn create_mock_gemini_requiring_trust(dir: &Path) -> PathBuf {
+    let refusal = "Gemini CLI is not running in a trusted directory. To proceed, either use `--skip-trust`, set the `GEMINI_CLI_TRUST_WORKSPACE=true` environment variable, or trust this directory in interactive mode.";
+    let unix = format!(
+        r#"
+if [ "$1" = "--version" ]; then echo "gemini 0.71.1-mock"; exit 0; fi
+case "$*" in
+  *--skip-trust*) ;;
+  *) printf '\033[31m%s\033[0m\n' '{refusal}' >&2; exit 1 ;;
+esac
+echo '{{"type":"init","session_id":"gemini-trusted","model":"gemini-2.5-pro"}}'
+echo '{{"type":"message","role":"assistant","content":"trusted run","delta":false}}'
+echo '{{"type":"result","status":"success","stats":{{"input_tokens":1,"output_tokens":1,"duration_ms":1}}}}'
+"#
+    );
+    let win = format!(
+        "if \"%~1\"==\"--version\" (echo gemini 0.71.1-mock & exit /b 0)\r\n\
+         echo %* | findstr /C:\"--skip-trust\" >nul || (echo \u{1b}[31m{refusal}\u{1b}[0m 1>&2 & exit /b 1)\r\n\
+         echo {{\"type\":\"init\",\"session_id\":\"gemini-trusted\",\"model\":\"gemini-2.5-pro\"}}\r\n\
+         echo {{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"trusted run\",\"delta\":false}}\r\n\
+         echo {{\"type\":\"result\",\"status\":\"success\",\"stats\":{{\"input_tokens\":1,\"output_tokens\":1,\"duration_ms\":1}}}}"
+    );
+    write_mock_script(dir, "mock-gemini-trust", &unix, &win)
+}
+
+#[tokio::test]
+async fn gemini_untrusted_folder_gives_clear_error_and_trust_option_runs() {
+    let tmp = tempdir().unwrap();
+    let bin = create_mock_gemini_requiring_trust(tmp.path());
+    let mut request = TaskExecutionRequest::new("hola", tmp.path().to_path_buf());
+    request.timeout_secs = Some(30);
+
+    // Default: no `--skip-trust`; the refusal becomes an actionable, colour-free error.
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let err = GeminiAdapter::with_binary(bin.clone())
+        .execute_task(request.clone(), tx, CancellationToken::new())
+        .await
+        .expect_err("untrusted folder is refused");
+    let message = err.to_string();
+    assert!(message.contains("does not trust the folder"), "{message}");
+    assert!(message.contains("--gemini-trust-workspace"), "{message}");
+    assert!(!message.contains('\u{1b}'), "ANSI codes leaked: {message:?}");
+
+    // Opt-in: the adapter passes `--skip-trust` and the run succeeds.
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let result = GeminiAdapter::with_binary(bin)
+        .with_trusted_workspace(true)
+        .execute_task(request, tx, CancellationToken::new())
+        .await
+        .expect("trusted run succeeds");
+    assert_eq!(result.final_text, "trusted run");
+}
+
+/// `agy` mock: behaviour chosen by the prompt text, as documented for `agy -p --output-format stream-json`.
+fn create_mock_agy(dir: &Path, capture_args: &Path) -> PathBuf {
+    let ok = [
+        r#"{"event":"init","conversation_id":"conv-42","init":{"cwd":".","tools":[],"permission_mode":"request-review"}}"#,
+        r#"{"event":"step_update","step_update":{"conversation_id":"conv-42","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hola desde agy"}}"#,
+        r#"{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Hola desde agy","duration_seconds":0.4,"num_turns":1,"usage":{"input_tokens":5,"output_tokens":4,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":9}}}"#,
+    ];
+    let unix_ok: String = ok.iter().map(|l| format!("echo '{l}'\n")).collect();
+    let win_ok: String = ok.iter().map(|l| format!("echo {l}\r\n")).collect();
+    let unix = format!(
+        r#"
+if [ "$1" = "--version" ]; then echo "agy 1.6.0-mock"; exit 0; fi
+echo "$@" >> "{cap}"
+case "$2" in
+  silent) exit 0 ;;
+  noauth) echo "Error: authentication required" >&2; exit 1 ;;
+esac
+{unix_ok}"#,
+        cap = capture_args.display()
+    );
+    let win = format!(
+        "if \"%~1\"==\"--version\" (echo agy 1.6.0-mock & exit /b 0)\r\n\
+         echo %* >> \"{cap}\"\r\n\
+         if \"%~2\"==\"silent\" exit /b 0\r\n\
+         if \"%~2\"==\"noauth\" (echo Error: authentication required 1>&2 & exit /b 1)\r\n\
+         {win_ok}",
+        cap = capture_args.display()
+    );
+    write_mock_script(dir, "mock-agy", &unix, &win)
+}
+
+#[tokio::test]
+async fn antigravity_adapter_runs_headless_and_reports_silent_or_unauthenticated_runs() {
+    use orchestra_agent_antigravity::AntigravityAdapter;
+
+    let tmp = tempdir().unwrap();
+    let capture = tmp.path().join("agy_args.txt");
+    let adapter = AntigravityAdapter::with_binary(create_mock_agy(tmp.path(), &capture));
+
+    let detected = adapter.detect().await.unwrap();
+    assert!(detected.installed);
+    assert_eq!(detected.version.as_deref(), Some("agy 1.6.0-mock"));
+
+    let run = |prompt: &str| {
+        let mut req = TaskExecutionRequest::new(prompt, tmp.path().to_path_buf());
+        req.sandbox = SandboxPolicy::ReadOnly;
+        req.timeout_secs = Some(30);
+        req
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let result = adapter
+        .execute_task(run("hola"), tx, CancellationToken::new())
+        .await
+        .expect("successful run");
+    assert_eq!(result.final_text, "Hola desde agy");
+    assert_eq!(result.provider_session_id.as_deref(), Some("conv-42"));
+    assert_eq!(result.agent, AgentKind::Antigravity);
+    let mut saw_delta = false;
+    while let Ok(ev) = rx.try_recv() {
+        saw_delta |= matches!(ev, AgentEvent::TextDelta { .. });
+    }
+    assert!(saw_delta, "text arrives as deltas");
+    let args = fs::read_to_string(&capture).unwrap();
+    assert!(args.contains("-p hola") && args.contains("--output-format stream-json") && args.contains("--mode plan"), "{args}");
+
+    // Exit 0 with no output must not be reported as success.
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let err = adapter
+        .execute_task(run("silent"), tx, CancellationToken::new())
+        .await
+        .expect_err("silent run is a failure");
+    assert!(err.to_string().contains("no result"), "{err}");
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let err = adapter
+        .execute_task(run("noauth"), tx, CancellationToken::new())
+        .await
+        .expect_err("missing sign-in");
+    assert!(matches!(err, AgentError::NotAuthenticated { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn regression_failed_first_turn_does_not_persist_orphan_session() {
+    let tmp = tempdir().unwrap();
+    let storage = tmp.path().join(".orchestra").join("sessions");
+
+    // 1. No eligible backend -> routing fails and must leave 0 session files on disk.
+    let empty_rt = OrchestraRuntime::empty(Some(storage.clone()), RouterConfig::default()).unwrap();
+    let res = empty_rt
+        .execute(
+            RunTaskRequest::new("hello", tmp.path().to_path_buf()),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(res.is_err());
+    assert!(empty_rt.list_sessions().await.is_empty());
+    let json_count = fs::read_dir(&storage)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert_eq!(json_count, 0, "routing failure must not create orphan session JSON");
+
+    // 2. Failing adapter on first turn -> still 0 session files on disk.
+    let failing_codex = create_mock_codex_rate_limited(tmp.path());
+    let mut rt = OrchestraRuntime::empty(Some(storage.clone()), RouterConfig::default()).unwrap();
+    rt.register_backend(Arc::new(CodexAdapter::with_binary(failing_codex)));
+    let mut fail_req = RunTaskRequest::new("hello", tmp.path().to_path_buf());
+    fail_req.forced_agent = Some(AgentKind::Codex);
+    assert!(rt.execute(fail_req, CancellationToken::new()).await.is_err());
+    assert!(rt.list_sessions().await.is_empty());
+
+    // 3. Successful turn persists the session with the exact session_id emitted in EventBus.
+    let codex_args = tmp.path().join("codex_sess_args.txt");
+    let ok_codex = create_mock_codex(tmp.path(), &codex_args);
+    let mut ok_rt = OrchestraRuntime::empty(Some(storage.clone()), RouterConfig::default()).unwrap();
+    ok_rt.register_backend(Arc::new(CodexAdapter::with_binary(ok_codex)));
+    let mut rx = ok_rt.subscribe_events();
+    let mut ok_req = RunTaskRequest::new("primer turno", tmp.path().to_path_buf());
+    ok_req.forced_agent = Some(AgentKind::Codex);
+    let outcome = ok_rt
+        .execute(ok_req, CancellationToken::new())
+        .await
+        .expect("turn succeeds");
+
+    let mut saw_matching_session = false;
+    while let Ok(env) = rx.try_recv() {
+        if env.session_id.as_deref() == Some(&outcome.session_id.to_string()) {
+            saw_matching_session = true;
+        }
+    }
+    assert!(saw_matching_session, "streamed events carry the persisted session_id");
+    let persisted = ok_rt.get_session(outcome.session_id).await.expect("session persisted");
+    assert_eq!(persisted.turns.len(), 1);
 }

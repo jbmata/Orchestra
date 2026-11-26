@@ -9,3 +9,9 @@ Thumbs.db
 .env.*
 *.local.*
 .orchestra/
+node_modules/
+vscode-extension/out/
+vscode-extension/bin/
+*.vsix
+/vscode-extension/LICENSE
+/vscode-extension/NOTICE

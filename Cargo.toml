@@ -6,14 +6,18 @@ members = [
     "crates/agent-codex",
     "crates/agent-claude",
     "crates/agent-gemini",
+    "crates/agent-antigravity",
     "crates/planner",
     "crates/router",
     "crates/scheduler",
     "crates/sandbox",
     "crates/validator",
+    "crates/latex-engine",
     "crates/memory",
     "crates/sessions",
     "crates/runtime",
+    "crates/protocol",
+    "crates/app-server",
     "crates/cli",
 ]
 resolver = "2"
@@ -31,14 +35,17 @@ orchestra-executor = { path = "crates/executor" }
 orchestra-agent-codex = { path = "crates/agent-codex" }
 orchestra-agent-claude = { path = "crates/agent-claude" }
 orchestra-agent-gemini = { path = "crates/agent-gemini" }
+orchestra-agent-antigravity = { path = "crates/agent-antigravity" }
 orchestra-planner = { path = "crates/planner" }
 orchestra-router = { path = "crates/router" }
 orchestra-scheduler = { path = "crates/scheduler" }
 orchestra-sandbox = { path = "crates/sandbox" }
 orchestra-validator = { path = "crates/validator" }
+orchestra-latex-engine = { path = "crates/latex-engine" }
 orchestra-memory = { path = "crates/memory" }
 orchestra-sessions = { path = "crates/sessions" }
 orchestra-runtime = { path = "crates/runtime" }
+orchestra-protocol = { path = "crates/protocol" }
 
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }

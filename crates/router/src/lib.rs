@@ -233,7 +233,7 @@ impl Default for RouterConfig {
             profiles: vec![
                 AgentProfile::neutral(AgentKind::Codex),
                 AgentProfile::neutral(AgentKind::Claude),
-                AgentProfile::neutral(AgentKind::Gemini),
+                AgentProfile::neutral(AgentKind::Antigravity),
             ],
             unknown_auth_factor: default_unknown_auth_factor(),
             base_cooldown_secs: default_base_cooldown_secs(),
@@ -370,8 +370,9 @@ pub fn resolve_model_provider(model: &str, candidates: &[AgentCandidate]) -> Opt
     if norm.starts_with("claude-") || norm.starts_with("claude_") || norm == "claude" {
         return Some(AgentKind::Claude);
     }
+    // Gemini models run through Antigravity: Gemini CLI is no longer one of the app's providers.
     if norm.starts_with("gemini-") || norm.starts_with("gemini_") || norm == "gemini" {
-        return Some(AgentKind::Gemini);
+        return Some(AgentKind::Antigravity);
     }
     if norm.starts_with("gpt-")
         || norm.starts_with("o1")
@@ -1011,7 +1012,7 @@ mod tests {
             AgentKind::Codex => vec!["gpt-5.3-codex".to_string()],
             AgentKind::Claude => vec!["claude-sonnet-4-5".to_string()],
             AgentKind::Gemini => vec!["gemini-2.5-pro".to_string()],
-            AgentKind::Custom(_) => vec![],
+            AgentKind::Antigravity | AgentKind::Custom(_) => vec![],
         };
         AgentCandidate {
             agent,
@@ -1101,6 +1102,23 @@ mod tests {
         ambig.preferred_model = Some("mystery-model-x".to_string());
         let err = router.select(&ambig, &candidates).unwrap_err();
         assert!(matches!(err, RouterError::AmbiguousModel { .. }));
+    }
+
+    #[test]
+    fn gemini_models_route_to_antigravity() {
+        let router = WeightedDeterministicRouter::default();
+        let authenticated = AuthStatus::Authenticated {
+            method: None,
+            account: None,
+        };
+        let candidates = vec![
+            make_candidate(AgentKind::Codex, true, authenticated.clone()),
+            make_candidate(AgentKind::Antigravity, true, authenticated),
+        ];
+        let mut req = RoutingRequest::for_task(TaskKind::Coding);
+        req.preferred_model = Some("gemini-3-pro".to_string());
+        let decision = router.select(&req, &candidates).unwrap();
+        assert_eq!(decision.selected, AgentKind::Antigravity);
     }
 
     #[test]

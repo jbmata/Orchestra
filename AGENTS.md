@@ -3,7 +3,7 @@
 Este archivo es la **fuente única**. `CLAUDE.md` solo lo importa. Edita aquí.
 
 ## Qué es el proyecto
-**Orchestra** es un orquestador multiagente de IA local escrito en Rust, modular y agnóstico al proveedor, diseñado para coordinar ejecutables CLI oficiales autenticados del usuario (OpenAI Codex CLI, Anthropic Claude Code CLI, Google Gemini CLI y futuros agentes/modelos locales) sin API keys ni interceptación de credenciales OAuth. Véase `Vault/Referencias/Arquitectura.md`.
+**Orchestra** es un orquestador multiagente de IA local escrito en Rust, modular y agnóstico al proveedor, diseñado para coordinar ejecutables CLI oficiales autenticados del usuario (OpenAI Codex CLI, Anthropic Claude Code CLI, Google Antigravity CLI y futuros agentes/modelos locales) sin API keys ni interceptación de credenciales OAuth. Véase `Vault/Referencias/Arquitectura.md`.
 
 ## Memoria a largo plazo: LEE ESTO AL EMPEZAR
 La memoria del proyecto vive en `Vault/` (Markdown, formato Obsidian).

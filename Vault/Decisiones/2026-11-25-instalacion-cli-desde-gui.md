@@ -1,7 +1,7 @@
 # Decisión: Instalación asistida de CLI desde la GUI Windows
 
 - Fecha: 2026-11-25
-- Estado: adoptada (el usuario pidió implementar la instalación desde Orchestra)
+- Estado: adoptada (el usuario pidió implementar la instalación desde Orchestra); la parte de Gemini (npm y Node.js por WinGet), sustituida por [[2026-11-25-gemini-fuera-de-la-app]]
 - Procedencia: **Comprobado** con procesos simulados / **Fuente externa** para los métodos oficiales; descargas e instalaciones reales pendientes de validar.
 
 ## Decisión y motivo

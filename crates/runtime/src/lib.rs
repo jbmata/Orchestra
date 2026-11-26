@@ -17,9 +17,9 @@ use orchestra_agent_api::{
     ApprovalHandler, ApprovalRequest, LoginInstruction, SandboxPolicy, TaskExecutionRequest,
     TaskExecutionResult, TaskKind,
 };
+use orchestra_agent_antigravity::AntigravityAdapter;
 use orchestra_agent_claude::ClaudeAdapter;
 use orchestra_agent_codex::CodexAdapter;
-use orchestra_agent_gemini::GeminiAdapter;
 use orchestra_events::{AgentEvent, AgentKind, EventBus, EventEnvelope};
 use orchestra_memory::{
     MarkdownMemoryStore, MemoryConfig, MemoryError, MemoryStore, SessionMemoryInput,
@@ -167,7 +167,10 @@ pub struct OrchestraRuntime {
 }
 
 impl OrchestraRuntime {
-    /// Build a runtime pre-populated with Codex, Claude Code, and Gemini adapters.
+    /// Build a runtime pre-populated with Codex, Claude Code and Antigravity adapters.
+    ///
+    /// Gemini CLI is not registered: Google no longer serves personal accounts through it, so it
+    /// was removed from the app. Its adapter crate stays in the workspace, unused.
     ///
     /// When `storage_dir` is provided, sessions are stored there and sibling directories
     /// (`memories`, `worktrees`, `router_profiles.toml`, `audit.jsonl`) are initialized automatically.
@@ -175,7 +178,7 @@ impl OrchestraRuntime {
         let mut runtime = Self::empty(storage_dir, RouterConfig::default())?;
         runtime.register_backend(Arc::new(CodexAdapter::new()));
         runtime.register_backend(Arc::new(ClaudeAdapter::new()));
-        runtime.register_backend(Arc::new(GeminiAdapter::new()));
+        runtime.register_backend(Arc::new(AntigravityAdapter::new()));
         Ok(runtime)
     }
 
@@ -484,7 +487,9 @@ impl OrchestraRuntime {
         request: RunTaskRequest,
         cancel: CancellationToken,
     ) -> Result<RunTaskOutcome, RuntimeError> {
-        // 1. Ensure logical Orchestra session exists.
+        // 1. Validate existing session (if requested) or reserve a new session ID in memory.
+        //    New sessions are only persisted on disk once the first turn completes successfully,
+        //    so failed routing/auth/execution never leaves orphan 0-turn session files behind.
         let is_new_session = request.session_id.is_none();
         let session_id = match request.session_id {
             Some(existing) => {
@@ -493,10 +498,7 @@ impl OrchestraRuntime {
                 }
                 existing
             }
-            None => {
-                let mut sessions = self.sessions.write().await;
-                sessions.create_session(request.working_dir.clone(), None)?.id
-            }
+            None => Uuid::new_v4(),
         };
 
         // 2. Select agent (explicit override or active router).
@@ -510,7 +512,9 @@ impl OrchestraRuntime {
             routing_req.excluded_agents = request.excluded_agents.clone();
             routing_req.require_native_sandbox = request.require_os_sandbox;
             routing_req.allow_unknown_auth = request.allow_unknown_auth;
-            let decision = self.route_task(&routing_req, Some(session_id)).await?;
+            let decision = self
+                .route_task(&routing_req, request.session_id)
+                .await?;
             (decision.selected.clone(), Some(decision))
         };
 
@@ -533,7 +537,9 @@ impl OrchestraRuntime {
         }
 
         // 4. Look up existing provider binding, build handoff prompt, and inject bounded memory summary.
-        let (provider_session_id, mut effective_prompt) = {
+        let (provider_session_id, mut effective_prompt) = if is_new_session {
+            (None, request.prompt.clone())
+        } else {
             let sessions = self.sessions.read().await;
             let existing_provider_id = sessions
                 .get(session_id)
@@ -612,9 +618,16 @@ impl OrchestraRuntime {
                 )
                 .await;
 
-                // Persist provider binding and turn history.
+                // Persist new session (if first turn), provider binding, and turn history.
                 {
                     let mut sessions = self.sessions.write().await;
+                    if sessions.get(session_id).is_none() {
+                        sessions.create_session_with_id(
+                            session_id,
+                            request.working_dir.clone(),
+                            None,
+                        )?;
+                    }
                     if let Some(pid) = &result.provider_session_id {
                         sessions.bind_provider_session(
                             session_id,

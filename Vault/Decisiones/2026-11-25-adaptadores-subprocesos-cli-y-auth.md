@@ -1,7 +1,7 @@
 # Decisión: Adaptadores mediante subprocesos CLI oficiales y aislamiento de auth
 
 - Fecha: 2026-11-25
-- Estado: adoptada
+- Estado: adoptada; la parte de Gemini, sustituida por [[2026-11-25-gemini-fuera-de-la-app]]
 - Procedencia: **Comprobado** (Codex vía código fuente) / **Fuente externa** (documentación oficial de Claude Code CLI y Gemini CLI)
 
 ## Contexto

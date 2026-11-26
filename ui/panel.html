@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src {{cspSource}}; script-src 'nonce-{{nonce}}';">
+  <link rel="stylesheet" href="{{styleUri}}">
+  <title>Orchestra</title>
+</head>
+<body>
+  <header><div class="brand">O<span>Orchestra</span></div><span class="badge">Solo lectura</span></header>
+  <main>
+    <p id="workspace" class="workspace">Conectando con el proyecto…</p>
+    <section aria-labelledby="agents-title">
+      <div class="section-heading"><h1 id="agents-title">Agentes locales</h1><button id="detect" type="button" disabled>Detectar</button></div>
+      <ul id="agents" aria-live="polite"><li>Conectando con el motor…</li></ul>
+    </section>
+    <section aria-labelledby="task-title">
+      <h2 id="task-title">Nueva tarea</h2>
+      <label for="provider">Proveedor</label>
+      <select id="provider" disabled><option value="">Selección automática</option></select>
+      <label for="prompt">Qué quieres revisar</label>
+      <textarea id="prompt" rows="5" placeholder="Explica la estructura de este proyecto…" disabled></textarea>
+      <div class="actions"><button id="run" class="primary" type="button" disabled>Ejecutar</button><button id="cancel" type="button" disabled>Detener</button><span class="hint">Ctrl / ⌘ + Enter</span></div>
+    </section>
+    <section aria-labelledby="response-title">
+      <div class="section-heading"><h2 id="response-title">Respuesta</h2><span id="status" role="status" aria-live="polite">Conectando…</span></div>
+      <pre id="response" tabindex="0" aria-label="Respuesta del agente">La respuesta aparecerá aquí.</pre>
+    </section>
+  </main>
+  <footer>Orchestra local · tus CLI autenticados · sin claves de API</footer>
+  <script nonce="{{nonce}}" src="{{bridgeUri}}"></script>
+  <script nonce="{{nonce}}" type="module" src="{{panelUri}}"></script>
+</body>
+</html>

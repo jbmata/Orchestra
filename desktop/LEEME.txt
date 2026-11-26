@@ -1,20 +1,25 @@
 ORCHESTRA — INTERFAZ DE ESCRITORIO PARA WINDOWS
 
 Abre Orchestra-Desktop.exe. Mantén orchestra.exe en la misma carpeta.
-La interfaz usa WPF nativo de Windows (.NET Framework 4.x) con barra de título oscura
+La interfaz usa WPF nativo de Windows (.NET Framework 4.x) con aspecto claro
 y selector nativo de carpetas; el motor multiagente sigue siendo 100 % Rust.
 
 PRIMERA PRUEBA
 1. Pulsa Examinar y elige una copia de prueba de tu proyecto.
 2. Pulsa Detectar. Si falta un proveedor, pulsa Instalar en su tarjeta.
    Orchestra descarga su instalador oficial y muestra el progreso en Registro.
-   Para Gemini instala Node.js LTS con WinGet si falta una version compatible;
-   Windows puede solicitar permiso para instalarlo. Si no hay WinGet, el Registro
-   indica como instalar Node.js. Detener cancela el proceso del instalador.
+   Detener cancela el proceso del instalador.
 3. Al terminar se vuelven a detectar los proveedores. Pulsa Login en su tarjeta.
    Completa su flujo oficial en la terminal y vuelve a detectar.
 4. Mantén Solo lectura y ejecuta la tarea inicial para comprobar la respuesta.
 5. Consulta Registro si hay un error. Cancelar detiene el proceso y sus descendientes.
+
+ANTIGRAVITY
+Antigravity CLI (agy) es el sustituto de Google para Gemini CLI con cuentas
+personales; Gemini CLI ya no aparece en Orchestra. Instalar usa el instalador
+oficial (verifica SHA-512). Login abre una consola con agy: elige iniciar sesión
+con Google, cierra la ventana y pulsa Detectar. Aviso: la FAQ de Antigravity dice que usar agy desde aplicaciones de
+terceros no está soportado en planes personales y puede suspender la cuenta.
 
 PRUEBAS MULTIAGENTE
 Ágora lanza un debate multiagente en modo solo lectura con todos los proveedores

@@ -85,9 +85,13 @@ pub struct OrchestraSession {
 
 impl OrchestraSession {
     pub fn new(working_dir: PathBuf, name: Option<String>) -> Self {
+        Self::with_id(Uuid::new_v4(), working_dir, name)
+    }
+
+    pub fn with_id(id: Uuid, working_dir: PathBuf, name: Option<String>) -> Self {
         let now = Utc::now();
         Self {
-            id: Uuid::new_v4(),
+            id,
             name,
             working_dir,
             created_at: now,
@@ -260,7 +264,16 @@ impl SessionManager {
         working_dir: PathBuf,
         name: Option<String>,
     ) -> Result<OrchestraSession, SessionError> {
-        let session = OrchestraSession::new(working_dir, name);
+        self.create_session_with_id(Uuid::new_v4(), working_dir, name)
+    }
+
+    pub fn create_session_with_id(
+        &mut self,
+        id: Uuid,
+        working_dir: PathBuf,
+        name: Option<String>,
+    ) -> Result<OrchestraSession, SessionError> {
+        let session = OrchestraSession::with_id(id, working_dir, name);
         let persisted = self.persist_merged(&session)?;
         self.sessions.insert(persisted.id, persisted.clone());
         Ok(persisted)

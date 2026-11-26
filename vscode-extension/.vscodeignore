@@ -1,0 +1,8 @@
+node_modules/**
+src/**
+test/**
+scripts/**
+.vscode/**
+tsconfig.json
+package-lock.json
+**/*.map

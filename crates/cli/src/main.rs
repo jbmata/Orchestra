@@ -344,7 +344,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Auth { agent, login } => {
             if login {
                 let Some(agent_str) = agent else {
-                    return Err("specify an agent (codex, claude, gemini) with --login".into());
+                    return Err("specify an agent (codex, claude, antigravity) with --login".into());
                 };
                 let kind: AgentKind = agent_str.parse()?;
                 let instr = runtime.login_instruction(&kind)?;

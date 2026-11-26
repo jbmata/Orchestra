@@ -28,6 +28,8 @@ try {
         /r:System.Web.Extensions.dll `
         (Join-Path $PSScriptRoot 'OrchestraGui.cs') (Join-Path $PSScriptRoot 'PlanMapView.cs')
     if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar la interfaz de Windows.' }
+    $oldPdfRenderer = Join-Path $output 'Orchestra-PdfRenderer.exe'
+    if (Test-Path -LiteralPath $oldPdfRenderer) { Remove-Item -LiteralPath $oldPdfRenderer -Force }
     Copy-Item -LiteralPath (Join-Path $projectRoot "target/$profile/orchestra.exe") -Destination (Join-Path $output 'orchestra.exe') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE'), (Join-Path $projectRoot 'NOTICE') -Destination $output -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LEEME.txt') -Destination $output -Force

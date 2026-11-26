@@ -16,19 +16,19 @@ using System.Windows.Threading;
 // ships with .NET Framework 4 (no string interpolation, no null-conditional operators).
 internal sealed class PlanMapView : Border
 {
-    private static readonly SolidColorBrush BgCard = Hex("#0D1117");
-    private static readonly SolidColorBrush BgPanel = Hex("#161C27");
-    private static readonly SolidColorBrush BgElevated = Hex("#1C2433");
-    private static readonly SolidColorBrush LineBrush = Hex("#2A3548");
-    private static readonly SolidColorBrush TextPrimary = Hex("#F1F5F9");
-    private static readonly SolidColorBrush TextSecondary = Hex("#94A3B8");
-    private static readonly SolidColorBrush TextMuted = Hex("#64748B");
-    private static readonly SolidColorBrush Indigo = Hex("#6366F1");
-    private static readonly SolidColorBrush Emerald = Hex("#10B981");
-    private static readonly SolidColorBrush Amber = Hex("#F59E0B");
-    private static readonly SolidColorBrush Sky = Hex("#38BDF8");
-    private static readonly SolidColorBrush Rose = Hex("#EF4444");
-    private static readonly SolidColorBrush Violet = Hex("#8B5CF6");
+    private static readonly SolidColorBrush BgCard = Hex("#FFFFFF");
+    private static readonly SolidColorBrush BgPanel = Hex("#F8F8F9");
+    private static readonly SolidColorBrush BgElevated = Hex("#EBEBEF");
+    private static readonly SolidColorBrush LineBrush = Hex("#E4E4E7");
+    private static readonly SolidColorBrush TextPrimary = Hex("#09090B");
+    private static readonly SolidColorBrush TextSecondary = Hex("#52525B");
+    private static readonly SolidColorBrush TextMuted = Hex("#71717A");
+    private static readonly SolidColorBrush Indigo = Hex("#18181B");
+    private static readonly SolidColorBrush Emerald = Hex("#16A34A");
+    private static readonly SolidColorBrush Amber = Hex("#D97706");
+    private static readonly SolidColorBrush Sky = Hex("#2563EB");
+    private static readonly SolidColorBrush Rose = Hex("#DC2626");
+    private static readonly SolidColorBrush Violet = Hex("#3F3F46");
 
     private const double NodeWidth = 214;
     private const double NodeHeight = 74;
@@ -70,11 +70,9 @@ internal sealed class PlanMapView : Border
     internal PlanMapView(bool conversationsMode)
     {
         conversations = conversationsMode;
-        Background = BgCard;
-        BorderBrush = LineBrush;
-        BorderThickness = new Thickness(1);
-        CornerRadius = new CornerRadius(12);
-        Padding = new Thickness(16, 14, 16, 14);
+        Background = Brushes.Transparent;
+        BorderThickness = new Thickness(0);
+        Padding = new Thickness(0);
         Child = BuildLayout();
 
         timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -323,14 +321,14 @@ internal sealed class PlanMapView : Border
     {
         var root = new StackPanel();
 
-        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
         var tabs = new Border {
             Background = BgPanel, BorderBrush = LineBrush, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8), Padding = new Thickness(3), VerticalAlignment = VerticalAlignment.Center
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(2), VerticalAlignment = VerticalAlignment.Center
         };
         var tabRow = new StackPanel { Orientation = Orientation.Horizontal };
-        graphTab = Tab("◇ Grafo");
-        lanesTab = Tab("☰ Carriles por agente");
+        graphTab = Tab("Grafo");
+        lanesTab = Tab("Carriles");
         graphTab.Click += delegate { ShowLanes(false); };
         lanesTab.Click += delegate { ShowLanes(true); };
         tabRow.Children.Add(graphTab);
@@ -342,35 +340,35 @@ internal sealed class PlanMapView : Border
         var titles = new StackPanel();
         titles.Children.Add(new TextBlock {
             Text = conversations ? "CONVERSACIONES EN PARALELO" : "EJECUCIÓN DEL PLAN",
-            FontSize = 11, FontWeight = FontWeights.Bold, Foreground = conversations ? Violet : Sky
+            FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = TextMuted
         });
-        titleText = new TextBlock { Text = "Preparando…", FontSize = 14.5, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 3, 0, 0) };
+        titleText = new TextBlock { Text = "Preparando…", FontSize = 14.5, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) };
         titles.Children.Add(titleText);
         var stats = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        countersText = new TextBlock { FontSize = 12, Foreground = TextSecondary };
-        elapsedText = new TextBlock { FontSize = 12, Foreground = TextMuted, Margin = new Thickness(14, 0, 0, 0) };
+        countersText = new TextBlock { FontSize = 11.5, Foreground = TextSecondary };
+        elapsedText = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 11.5, Foreground = TextMuted, Margin = new Thickness(14, 0, 0, 0) };
         stats.Children.Add(countersText);
         stats.Children.Add(elapsedText);
         titles.Children.Add(stats);
         header.Children.Add(titles);
         root.Children.Add(header);
 
-        finishText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, TextWrapping = TextWrapping.Wrap };
+        finishText = new TextBlock { FontSize = 12.5, FontWeight = FontWeights.Medium, Foreground = TextPrimary, TextWrapping = TextWrapping.Wrap };
         finishBanner = new Border {
-            CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 8, 12, 8),
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(12, 8, 12, 8),
             Margin = new Thickness(0, 0, 0, 10), BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed, Child = finishText
         };
         root.Children.Add(finishBanner);
 
         // Map (graph or lanes) on the left, detail of the selected item on the right.
-        var body = new Grid { Height = 300 };
+        var body = new Grid { Height = 320 };
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(300) });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(310) });
 
         var mapArea = new Border {
             Background = BgPanel, BorderBrush = LineBrush, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10), ClipToBounds = true
+            CornerRadius = new CornerRadius(6), ClipToBounds = true
         };
         var mapGrid = new Grid();
         graphCanvas = new Canvas { Margin = new Thickness(16) };
@@ -393,22 +391,28 @@ internal sealed class PlanMapView : Border
 
         var detail = new Border {
             Background = BgPanel, BorderBrush = LineBrush, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10), Padding = new Thickness(12, 10, 12, 12), Margin = new Thickness(10, 0, 0, 0)
+            CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 10, 12, 12), Margin = new Thickness(10, 0, 0, 0)
         };
         var detailDock = new DockPanel();
-        detailTitle = new TextBlock { Text = "Pulsa un elemento del mapa para ver su salida en vivo.", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, TextWrapping = TextWrapping.Wrap };
-        detailMeta = new TextBlock { FontSize = 11.5, Foreground = TextSecondary, Margin = new Thickness(0, 3, 0, 8), TextWrapping = TextWrapping.Wrap };
+        detailTitle = new TextBlock { Text = "Selecciona un nodo para ver su salida.", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = TextPrimary, TextWrapping = TextWrapping.Wrap };
+        detailMeta = new TextBlock { FontSize = 11, Foreground = TextMuted, Margin = new Thickness(0, 3, 0, 8), TextWrapping = TextWrapping.Wrap };
         DockPanel.SetDock(detailTitle, Dock.Top);
         DockPanel.SetDock(detailMeta, Dock.Top);
         detailOutput = new TextBox {
             IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = BgCard, Foreground = Hex("#CBD5E1"), BorderBrush = LineBrush, BorderThickness = new Thickness(1),
-            Padding = new Thickness(9, 7, 9, 7), FontFamily = new FontFamily("Consolas"), FontSize = 12
+            Background = Brushes.Transparent, Foreground = Hex("#27272A"),
+            BorderThickness = new Thickness(0), Padding = new Thickness(0),
+            FontFamily = new FontFamily("Consolas"), FontSize = 11.5
+        };
+        var detailOutBox = new Border {
+            Background = BgCard, BorderBrush = LineBrush, BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(9, 7, 9, 7),
+            Child = detailOutput
         };
         detailDock.Children.Add(detailTitle);
         detailDock.Children.Add(detailMeta);
-        detailDock.Children.Add(detailOutput);
+        detailDock.Children.Add(detailOutBox);
         detail.Child = detailDock;
         Grid.SetColumn(detail, 1);
         body.Children.Add(detail);
@@ -495,8 +499,8 @@ internal sealed class PlanMapView : Border
     private Border BuildNode(MapTask t)
     {
         var node = new Border {
-            Width = NodeWidth, Height = NodeHeight, CornerRadius = new CornerRadius(9),
-            BorderThickness = new Thickness(1.5), Padding = new Thickness(10, 7, 10, 7), Cursor = Cursors.Hand,
+            Width = NodeWidth, Height = NodeHeight, CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1), Padding = new Thickness(10, 7, 10, 7), Cursor = Cursors.Hand,
             ToolTip = t.Title
         };
         var stack = new StackPanel();
@@ -526,8 +530,8 @@ internal sealed class PlanMapView : Border
         int done = tasks.Count(x => x.State == "completed");
         int failed = tasks.Count(x => x.State == "failed" || x.State == "cancelled" || x.State == "skipped");
         int queued = tasks.Count - running - done - failed;
-        countersText.Text = "● " + running + " en curso   ✓ " + done + " completadas   ✕ " + failed + " con fallo   ○ " + queued + " en cola";
-        elapsedText.Text = "⏱ " + Seconds(now - startedAt);
+        countersText.Text = running + " en curso  ·  " + done + " completadas  ·  " + failed + " con fallo  ·  " + queued + " en cola";
+        elapsedText.Text = Seconds(now - startedAt);
 
         foreach (var t in tasks) {
             if (t.Node == null) continue;
@@ -554,7 +558,7 @@ internal sealed class PlanMapView : Border
     private void RenderLanes()
     {
         DateTime now = finishedAt ?? DateTime.Now;
-        var agents = new List<string> { "codex", "claude", "gemini" };
+        var agents = new List<string> { "codex", "claude", "antigravity" };
         foreach (var a in AgentsUsed) if (!agents.Contains(a)) agents.Add(a);
 
         lanesCanvas.Children.Clear();
@@ -567,7 +571,7 @@ internal sealed class PlanMapView : Border
 
         for (int i = 0; i <= 4; i++) {
             double x = LaneLabelWidth + width * i / 4.0;
-            var tick = new Rectangle { Width = 1, Height = lanesBottom - axis, Fill = Hex("#1F2937") };
+            var tick = new Rectangle { Width = 1, Height = lanesBottom - axis, Fill = Hex("#EAEAEF") };
             Canvas.SetLeft(tick, x);
             Canvas.SetTop(tick, axis);
             lanesCanvas.Children.Add(tick);
@@ -581,7 +585,7 @@ internal sealed class PlanMapView : Border
         foreach (var agent in agents) {
             double laneTop = axis + laneIndex * LaneHeight;
             AddLaneLabel(Capitalize(agent), AgentBrush(agent), laneTop);
-            var separator = new Rectangle { Width = LaneLabelWidth + width, Height = 1, Fill = Hex("#1A2230") };
+            var separator = new Rectangle { Width = LaneLabelWidth + width, Height = 1, Fill = Hex("#E4E4E7") };
             Canvas.SetTop(separator, laneTop + LaneHeight - 1);
             lanesCanvas.Children.Add(separator);
 
@@ -600,7 +604,7 @@ internal sealed class PlanMapView : Border
                 double w = Math.Max(8, (end - item.Seg.Start).TotalSeconds / span * width);
                 var brush = AgentBrush(agent);
                 bool runningNow = item.Seg.End == null;
-                string label = (runningNow ? "▶ " : item.Seg.Failed ? "✕ " : "✓ ") + item.Task.Id + "  " + item.Task.Title;
+                string label = item.Task.Id + "  " + item.Task.Title;
                 var bar = new Border {
                     Width = w, Height = barHeight, CornerRadius = new CornerRadius(4),
                     Background = new SolidColorBrush(Color.FromArgb((byte)(runningNow ? 110 : 190), brush.Color.R, brush.Color.G, brush.Color.B)),
@@ -665,10 +669,10 @@ internal sealed class PlanMapView : Border
         SolidColorBrush color = wasCancelled ? Amber : planSucceeded ? Emerald : Rose;
         string what = conversations ? "conversaciones" : "tareas";
         finishText.Text = wasCancelled
-            ? "■ Detenido tras " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas"
+            ? "Detenido tras " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas"
             : planSucceeded
-                ? "✓ Todo terminado en " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas"
-                : "✕ Terminado con fallos en " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas";
+                ? "Completado en " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas"
+                : "Terminado con fallos en " + elapsed + " · " + done + "/" + tasks.Count + " " + what + " completadas";
         finishText.Foreground = color;
         finishBanner.BorderBrush = color;
         finishBanner.Background = new SolidColorBrush(Color.FromArgb(28, color.Color.R, color.Color.G, color.Color.B));
@@ -785,7 +789,7 @@ internal sealed class PlanMapView : Border
             case "completed": return Emerald;
             case "failed": return Rose;
             case "cancelled": return Amber;
-            default: return Hex("#334155");
+            default: return Hex("#D4D4D8");
         }
     }
 
@@ -795,6 +799,7 @@ internal sealed class PlanMapView : Border
         if (lower.Contains("codex")) return Emerald;
         if (lower.Contains("claude")) return Amber;
         if (lower.Contains("gemini")) return Sky;
+        if (lower.Contains("antigravity")) return Hex("#C026D3");
         return Indigo;
     }
 
