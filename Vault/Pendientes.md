@@ -8,9 +8,9 @@ _Última actualización: 2026-11-26_
 - [ ] Propagar los cambios de archivos entre tareas dependientes de `run-plan --worktrees` y añadir una regresión A crea archivo → B lo utiliza. Actualmente cada intento parte del `HEAD` original y solo recibe el texto de las dependencias; conservar los worktrees permite revisión, pero no resuelve esta integración (**Comprobado** por código).
 - [x] Poner `Orchestra/` bajo Git local con rama `main` y commit inicial de código, tests, documentación y Vault (2026-11-25). Ya cumple el requisito de repositorio con commit para crear worktrees; esto no resuelve la propagación de archivos entre tareas dependientes.
 - [ ] Con el primer CLI real autenticado, capturar su salida JSONL y añadirla como fixtures de los tests de parsers. Hoy los parsers se basan en documentación y código fuente, no en salidas reales.
-- [ ] Añadir tests a `cli` (0), `scheduler` (1) y `memory` (1).
+- [ ] Añadir tests a `cli` (0) y `memory` (1) (`scheduler` subió de 1 a 5 tests el 2026-11-26).
 - [ ] Valorar conectar validación y revisión cruzada al cierre de tareas/planes: hoy `execute_plan_with` delega al scheduler sin comprobar criterios de aceptación mediante `ValidationPipeline`; los helpers de revisión cruzada no tienen llamadas en runtime/CLI (**Comprobado** por lectura, 2026-11-26; sin cambio de comportamiento).
-- [ ] Valorar la coordinación de escrituras sobre un mismo archivo y su integración: hoy solo hay avisos de solapamiento, aislamiento opcional en CLI y serialización explícita dentro del plan. En la consulta de 2026-11-26 se propone un único escritor por archivo y revisión de la integración; no se ha adoptado ni implementado un mecanismo nuevo. Véase [[Limitaciones]].
+- [x] Coordinar escrituras concurrentes sobre archivos declarados en `DagScheduler` con patrones RTOS (locks atómicos RwLock en `affected_files`, herencia de prioridad en el DAG, aging anti-inanición y watchdog de progreso alimentado por streaming, [[2026-11-26-planificador-rtos-recursos-watchdog]]). Implementado y verificado el 2026-11-26 (91/91 tests Rust, Clippy `-D warnings`). Queda pendiente la integración guiada de diffs desde worktrees y la propagación `A → B` (**Comprobado**).
 
 ## Gemini CLI — 2026-11-25
 - [x] Confianza de carpeta opcional ([[2026-11-25-gemini-confianza-carpeta]]), después retirada.

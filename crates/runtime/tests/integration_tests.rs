@@ -563,6 +563,7 @@ async fn phase2_plan_dag_reassignment_memory_and_validation_end_to_end() {
                 default_timeout_secs: Some(15),
                 failure_policy: FailurePolicy::ContinueIndependent,
                 max_backoff_ms: Some(15),
+                ..SchedulerConfig::default()
             },
             false,
             CancellationToken::new(),
@@ -806,6 +807,7 @@ fn worktree_test_config() -> SchedulerConfig {
         default_timeout_secs: Some(15),
         failure_policy: FailurePolicy::FailFast,
         max_backoff_ms: Some(15),
+        ..SchedulerConfig::default()
     }
 }
 
@@ -1276,6 +1278,7 @@ async fn parallel_conversations_respect_per_agent_limit_and_stream_progress() {
         default_timeout_secs: Some(30),
         failure_policy: FailurePolicy::ContinueIndependent,
         max_backoff_ms: Some(10),
+        ..SchedulerConfig::default()
     };
     let started = std::time::Instant::now();
     let report = runtime
@@ -1519,4 +1522,80 @@ async fn regression_failed_first_turn_does_not_persist_orphan_session() {
     assert!(saw_matching_session, "streamed events carry the persisted session_id");
     let persisted = ok_rt.get_session(outcome.session_id).await.expect("session persisted");
     assert_eq!(persisted.turns.len(), 1);
+}
+
+#[tokio::test]
+async fn rtos_scheduler_serializes_overlapping_writers_in_runtime_plan() {
+    use orchestra_planner::{PlannedTask, TaskPlan, validate_plan};
+    use orchestra_runtime::PlanRunOptions;
+    use orchestra_scheduler::SchedulerEvent;
+
+    let tmp = tempdir().unwrap();
+    let codex_args = tmp.path().join("codex_rtos_args.txt");
+    let mut runtime = OrchestraRuntime::empty(None, RouterConfig::default()).unwrap();
+    runtime.register_backend(Arc::new(CodexAdapter::with_binary(create_mock_codex(
+        tmp.path(),
+        &codex_args,
+    ))));
+    let runtime = Arc::new(runtime);
+
+    let mut t1 = PlannedTask::new("a1", "Edit shared A", "first edit");
+    t1.affected_files = vec!["src/app.rs".to_string()];
+    t1.sandbox = SandboxPolicy::WorkspaceWrite;
+
+    let mut t2 = PlannedTask::new("a2", "Edit shared B", "second edit");
+    t2.affected_files = vec!["./src/app.rs".to_string()];
+    t2.sandbox = SandboxPolicy::WorkspaceWrite;
+
+    let validated = validate_plan(TaskPlan {
+        plan_id: uuid::Uuid::new_v4(),
+        goal: "Conflicting writers serialized by RTOS locks".to_string(),
+        requirements: Vec::new(),
+        constraints: Vec::new(),
+        tasks: vec![t1, t2],
+        created_at: chrono::Utc::now(),
+    })
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report = runtime
+        .execute_plan_with(
+            &validated,
+            tmp.path().to_path_buf(),
+            SchedulerConfig {
+                max_concurrency: 2,
+                default_max_retries: 0,
+                default_timeout_secs: Some(30),
+                enforce_resource_locks: true,
+                ..SchedulerConfig::default()
+            },
+            PlanRunOptions {
+                use_worktrees: false,
+                max_per_agent: None,
+                conversation_mode: false,
+                observer: Some(tx),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("plan executes");
+
+    assert!(report.succeeded, "{report:?}");
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+
+    let a1_finished = events
+        .iter()
+        .position(|e| matches!(e, SchedulerEvent::TaskFinished { record } if record.task_id == "a1"))
+        .expect("a1 finished");
+    let a2_started = events
+        .iter()
+        .position(|e| matches!(e, SchedulerEvent::TaskAttemptStarted { task_id, .. } if task_id == "a2"))
+        .expect("a2 started");
+    assert!(
+        a1_finished < a2_started,
+        "overlapping writer a2 must wait until a1 releases src/app.rs lock: {events:?}"
+    );
 }

@@ -166,6 +166,12 @@ enum Commands {
         /// Maximum tasks a single provider works on at the same time.
         #[arg(long)]
         max_per_agent: Option<usize>,
+        /// Progress watchdog timeout in seconds (cancels and retries a silent/stalled task).
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+        /// Allow concurrent writers on overlapping `affected_files` (disables atomic file locks).
+        #[arg(long)]
+        no_resource_locks: bool,
         /// Stream live progress as JSON lines (one event per line, then a `plan_report` line).
         #[arg(long)]
         events: bool,
@@ -195,6 +201,9 @@ enum Commands {
         /// Timeout per conversation in seconds.
         #[arg(long)]
         timeout: Option<u64>,
+        /// Progress watchdog timeout in seconds (cancels and retries a silent/stalled conversation).
+        #[arg(long)]
+        idle_timeout: Option<u64>,
         /// Isolate each conversation in its own detached Git worktree.
         #[arg(long)]
         worktrees: bool,
@@ -645,6 +654,8 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             worktrees,
             fail_fast,
             max_per_agent,
+            idle_timeout,
+            no_resource_locks,
             events,
             json,
         } => {
@@ -661,6 +672,9 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     FailurePolicy::ContinueIndependent
                 },
                 max_backoff_ms: Some(5_000),
+                enforce_resource_locks: !no_resource_locks,
+                default_idle_timeout_ms: idle_timeout.map(|s| s.saturating_mul(1_000)),
+                ..SchedulerConfig::default()
             };
 
             let options = PlanRunOptions {
@@ -682,6 +696,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             retries,
             sandbox,
             timeout,
+            idle_timeout,
             worktrees,
             events,
             json,
@@ -705,6 +720,8 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 default_timeout_secs: timeout,
                 failure_policy: FailurePolicy::ContinueIndependent,
                 max_backoff_ms: Some(5_000),
+                default_idle_timeout_ms: idle_timeout.map(|s| s.saturating_mul(1_000)),
+                ..SchedulerConfig::default()
             };
             let options = PlanRunOptions {
                 use_worktrees: worktrees,

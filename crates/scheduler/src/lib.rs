@@ -1,18 +1,22 @@
-//! Tokio-based DAG task scheduler supporting concurrency limits, priorities, retries,
-//! timeouts, cancellation, failure recovery, and cross-agent reassignment.
+//! Tokio-based DAG task scheduler inspired by RTOS resource scheduling:
+//! concurrency limits, atomic multi-resource RwLocks over `affected_files`,
+//! DAG priority inheritance, anti-starvation aging, progress watchdogs,
+//! retries, timeouts, cancellation, failure recovery, and cross-agent reassignment.
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use orchestra_agent_api::SandboxPolicy;
 use orchestra_events::{AgentEvent, AgentKind};
 use orchestra_executor::backoff;
 use orchestra_planner::{PlannedTask, ValidatedPlan};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -36,6 +40,14 @@ pub enum FailurePolicy {
     ContinueIndependent,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_aging_threshold() -> u32 {
+    2
+}
+
 /// Configuration for a `DagScheduler` run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchedulerConfig {
@@ -45,6 +57,21 @@ pub struct SchedulerConfig {
     pub failure_policy: FailurePolicy,
     /// Optional cap on retry backoff delay (useful in fast tests).
     pub max_backoff_ms: Option<u64>,
+    /// Enforce deadlock-free atomic RwLocks on each task's `affected_files`:
+    /// multiple `ReadOnly` readers may run concurrently, while writers acquire exclusive access.
+    #[serde(default = "default_true")]
+    pub enforce_resource_locks: bool,
+    /// Propagate downstream high/critical priorities upwards through the DAG to prevent
+    /// priority inversion on prerequisites.
+    #[serde(default = "default_true")]
+    pub enable_priority_inheritance: bool,
+    /// Number of scheduling deferrals needed to boost a waiting task's priority by +1 (`0` disables aging).
+    #[serde(default = "default_aging_threshold")]
+    pub aging_threshold: u32,
+    /// Optional RTOS progress watchdog in milliseconds: cancels & retries an attempt if no
+    /// heartbeat arrives within this idle window, even before `default_timeout_secs` expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_idle_timeout_ms: Option<u64>,
 }
 
 impl Default for SchedulerConfig {
@@ -55,6 +82,79 @@ impl Default for SchedulerConfig {
             default_timeout_secs: None,
             failure_policy: FailurePolicy::ContinueIndependent,
             max_backoff_ms: Some(5_000),
+            enforce_resource_locks: true,
+            enable_priority_inheritance: true,
+            aging_threshold: default_aging_threshold(),
+            default_idle_timeout_ms: None,
+        }
+    }
+}
+
+/// Lock-free progress heartbeat fed by runners (e.g. on every streamed `AgentEvent`)
+/// to keep the RTOS idle watchdog alive while a task makes forward progress.
+#[derive(Debug, Clone)]
+pub struct TaskHeartbeat {
+    inner: Arc<HeartbeatInner>,
+}
+
+#[derive(Debug)]
+struct HeartbeatInner {
+    started: Instant,
+    last_kick_ms: AtomicU64,
+    notify: Notify,
+}
+
+impl Default for TaskHeartbeat {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskHeartbeat {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(HeartbeatInner {
+                started: Instant::now(),
+                last_kick_ms: AtomicU64::new(0),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    /// Record forward progress on the current attempt (resets the idle watchdog timer).
+    pub fn kick(&self) {
+        let elapsed_ms = self.inner.started.elapsed().as_millis() as u64;
+        self.inner.last_kick_ms.store(elapsed_ms, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Duration elapsed since the most recent `kick()` (or attempt start).
+    pub fn elapsed_since_last_kick(&self) -> Duration {
+        let now_ms = self.inner.started.elapsed().as_millis() as u64;
+        let last_ms = self.inner.last_kick_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    /// Resolves once `idle_timeout` passes without any `kick()`.
+    pub async fn wait_for_stall(&self, idle_timeout: Duration) {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let idle = self.elapsed_since_last_kick();
+            if idle >= idle_timeout {
+                return;
+            }
+            let remaining = idle_timeout.saturating_sub(idle);
+            tokio::select! {
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(remaining) => {
+                    if self.elapsed_since_last_kick() >= idle_timeout {
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -70,6 +170,8 @@ pub struct TaskAttemptContext {
     pub excluded_agents: Vec<AgentKind>,
     /// Outputs produced by direct upstream dependency tasks (`dep_id -> summary/output`).
     pub dependency_outputs: HashMap<String, String>,
+    /// Progress watchdog handle: call `heartbeat.kick()` whenever the task emits activity.
+    pub heartbeat: TaskHeartbeat,
 }
 
 /// Successful result of one task execution attempt.
@@ -205,6 +307,165 @@ pub trait TaskRunner: Send + Sync {
     ) -> BoxFuture<'static, Result<TaskAttemptSuccess, TaskAttemptFailure>>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourceMode {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Default)]
+struct ResourceLockState {
+    readers: HashSet<String>,
+    writer: Option<String>,
+}
+
+/// Deadlock-free atomic multi-resource RwLock table for `affected_files`.
+/// Tasks acquire all required resources in one atomic check before spawning,
+/// breaking the Hold-and-Wait condition so deadlocks cannot occur.
+#[derive(Debug, Default)]
+struct ResourceLockTable {
+    resources: HashMap<String, ResourceLockState>,
+    held_by_task: HashMap<String, (BTreeSet<String>, ResourceMode)>,
+}
+
+impl ResourceLockTable {
+    fn can_acquire(
+        &self,
+        required: &BTreeSet<String>,
+        mode: ResourceMode,
+        reserved: &HashSet<String>,
+    ) -> bool {
+        for res in required {
+            if reserved.contains(res) {
+                return false;
+            }
+            if let Some(state) = self.resources.get(res) {
+                match mode {
+                    ResourceMode::Read => {
+                        if state.writer.is_some() {
+                            return false;
+                        }
+                    }
+                    ResourceMode::Write => {
+                        if state.writer.is_some() || !state.readers.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn acquire(&mut self, task_id: &str, required: &BTreeSet<String>, mode: ResourceMode) {
+        if required.is_empty() {
+            return;
+        }
+        for res in required {
+            let entry = self.resources.entry(res.clone()).or_default();
+            match mode {
+                ResourceMode::Read => {
+                    entry.readers.insert(task_id.to_string());
+                }
+                ResourceMode::Write => {
+                    entry.writer = Some(task_id.to_string());
+                }
+            }
+        }
+        self.held_by_task
+            .insert(task_id.to_string(), (required.clone(), mode));
+    }
+
+    fn release(&mut self, task_id: &str) {
+        let Some((held, mode)) = self.held_by_task.remove(task_id) else {
+            return;
+        };
+        for res in held {
+            if let Some(entry) = self.resources.get_mut(&res) {
+                match mode {
+                    ResourceMode::Read => {
+                        entry.readers.remove(task_id);
+                    }
+                    ResourceMode::Write => {
+                        if entry.writer.as_deref() == Some(task_id) {
+                            entry.writer = None;
+                        }
+                    }
+                }
+                if entry.writer.is_none() && entry.readers.is_empty() {
+                    self.resources.remove(&res);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_resource_path(raw: &str) -> Option<String> {
+    let mut normalized = raw.trim().replace('\\', "/");
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let canonical = trimmed.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let canonical = trimmed.to_string();
+    Some(canonical)
+}
+
+fn task_resources(task: &PlannedTask) -> BTreeSet<String> {
+    task.affected_files
+        .iter()
+        .filter_map(|p| normalize_resource_path(p))
+        .collect()
+}
+
+fn task_resource_mode(task: &PlannedTask) -> ResourceMode {
+    if task.sandbox == SandboxPolicy::ReadOnly {
+        ResourceMode::Read
+    } else {
+        ResourceMode::Write
+    }
+}
+
+/// Computes effective task priorities via bottom-up DAG priority inheritance:
+/// every prerequisite inherits at least the highest effective priority of any downstream dependent.
+fn compute_effective_priorities(
+    validated: &ValidatedPlan,
+    tasks_by_id: &HashMap<String, PlannedTask>,
+    dependents: &HashMap<String, Vec<String>>,
+    enabled: bool,
+) -> HashMap<String, u32> {
+    let mut effective: HashMap<String, u32> = tasks_by_id
+        .iter()
+        .map(|(id, task)| (id.clone(), task.priority as u32))
+        .collect();
+    if !enabled {
+        return effective;
+    }
+
+    for wave in validated.waves.iter().rev() {
+        for task_id in wave {
+            let mut best = effective.get(task_id).copied().unwrap_or(0);
+            if let Some(children) = dependents.get(task_id) {
+                for child in children {
+                    if let Some(&child_prio) = effective.get(child) {
+                        best = best.max(child_prio);
+                    }
+                }
+            }
+            effective.insert(task_id.clone(), best);
+        }
+    }
+    effective
+}
+
 /// Asynchronous DAG scheduler backed by Tokio.
 #[derive(Debug, Clone)]
 pub struct DagScheduler {
@@ -270,6 +531,11 @@ impl DagScheduler {
             .map(|t| (t.id.clone(), t))
             .collect();
 
+        let resources_by_id: HashMap<String, (BTreeSet<String>, ResourceMode)> = tasks_by_id
+            .iter()
+            .map(|(id, task)| (id.clone(), (task_resources(task), task_resource_mode(task))))
+            .collect();
+
         let mut remaining_deps: HashMap<String, HashSet<String>> = HashMap::new();
         let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
         for task in &validated.plan.tasks {
@@ -285,10 +551,19 @@ impl DagScheduler {
             }
         }
 
+        let effective_priorities = compute_effective_priorities(
+            validated,
+            &tasks_by_id,
+            &dependents,
+            self.config.enable_priority_inheritance,
+        );
+
         let mut ready: Vec<String> = remaining_deps
             .iter()
             .filter_map(|(id, deps)| deps.is_empty().then_some(id.clone()))
             .collect();
+        let mut defer_counts: HashMap<String, u32> = HashMap::new();
+        let mut lock_table = ResourceLockTable::default();
         let mut in_flight: HashSet<String> = HashSet::new();
         let mut records: HashMap<String, TaskRunRecord> = HashMap::new();
         let mut outputs: HashMap<String, String> = HashMap::new();
@@ -299,31 +574,66 @@ impl DagScheduler {
         let (done_tx, mut done_rx) = mpsc::channel::<TaskRunRecord>(validated.plan.tasks.len().max(8));
 
         loop {
-            // Sort ready tasks deterministically by priority (desc), then task ID (asc).
+            // Sort ready tasks deterministically by aged effective priority (desc),
+            // raw effective priority (desc), deferral count (desc), then task ID (asc).
+            let aging_threshold = self.config.aging_threshold;
             ready.sort_by(|a, b| {
-                tasks_by_id[b]
-                    .priority
-                    .cmp(&tasks_by_id[a].priority)
+                let eff_a = effective_priorities.get(a).copied().unwrap_or(0);
+                let eff_b = effective_priorities.get(b).copied().unwrap_or(0);
+                let def_a = defer_counts.get(a).copied().unwrap_or(0);
+                let def_b = defer_counts.get(b).copied().unwrap_or(0);
+                let score_a = eff_a.saturating_add(def_a.checked_div(aging_threshold).unwrap_or(0));
+                let score_b = eff_b.saturating_add(def_b.checked_div(aging_threshold).unwrap_or(0));
+                score_b
+                    .cmp(&score_a)
+                    .then_with(|| def_b.cmp(&def_a))
+                    .then_with(|| eff_b.cmp(&eff_a))
                     .then_with(|| a.cmp(b))
             });
 
-            // Dispatch eligible ready tasks respecting concurrency and `can_run_in_parallel`.
+            // Dispatch eligible ready tasks respecting concurrency, `can_run_in_parallel`,
+            // and atomic multi-resource RwLocks (with reservation fairness to prevent starvation).
             if !run_cancel.is_cancelled() {
                 let mut deferred = Vec::new();
+                let mut reserved_resources: HashSet<String> = HashSet::new();
                 for task_id in ready.drain(..) {
                     let task = &tasks_by_id[&task_id];
                     if exclusive_running || (!task.can_run_in_parallel && !in_flight.is_empty()) {
+                        *defer_counts.entry(task_id.clone()).or_insert(0) += 1;
                         deferred.push(task_id);
                         continue;
                     }
+
+                    let (req_resources, mode) = &resources_by_id[&task_id];
+                    if self.config.enforce_resource_locks
+                        && !lock_table.can_acquire(req_resources, *mode, &reserved_resources)
+                    {
+                        // Reserve all resources requested by this higher-priority / aged waiting task
+                        // so lower-priority tasks later in this wave cannot cut ahead on its files.
+                        if *mode == ResourceMode::Write {
+                            reserved_resources.extend(req_resources.iter().cloned());
+                        }
+                        *defer_counts.entry(task_id.clone()).or_insert(0) += 1;
+                        deferred.push(task_id);
+                        continue;
+                    }
+
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        if self.config.enforce_resource_locks && *mode == ResourceMode::Write {
+                            reserved_resources.extend(req_resources.iter().cloned());
+                        }
+                        *defer_counts.entry(task_id.clone()).or_insert(0) += 1;
                         deferred.push(task_id);
                         continue;
                     };
 
+                    if self.config.enforce_resource_locks {
+                        lock_table.acquire(&task_id, req_resources, *mode);
+                    }
                     if !task.can_run_in_parallel {
                         exclusive_running = true;
                     }
+                    defer_counts.remove(&task_id);
                     in_flight.insert(task_id.clone());
 
                     let dep_outputs: HashMap<String, String> = task
@@ -340,6 +650,7 @@ impl DagScheduler {
                         .max_retries
                         .unwrap_or(self.config.default_max_retries);
                     let timeout_secs = task.timeout_secs.or(self.config.default_timeout_secs);
+                    let idle_timeout_ms = self.config.default_idle_timeout_ms;
                     let max_backoff_ms = self.config.max_backoff_ms;
                     let task_observer = observer.clone();
 
@@ -353,6 +664,7 @@ impl DagScheduler {
                             attempt_cancel,
                             max_retries,
                             timeout_secs,
+                            idle_timeout_ms,
                             max_backoff_ms,
                             task_observer,
                         )
@@ -396,6 +708,7 @@ impl DagScheduler {
                     notify(&observer, SchedulerEvent::TaskFinished { record: rec.clone() });
                     let task_id = rec.task_id.clone();
                     in_flight.remove(&task_id);
+                    lock_table.release(&task_id);
                     if !tasks_by_id[&task_id].can_run_in_parallel {
                         exclusive_running = false;
                     }
@@ -493,6 +806,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
     cancel: CancellationToken,
     max_retries: u32,
     timeout_secs: Option<u64>,
+    idle_timeout_ms: Option<u64>,
     max_backoff_ms: Option<u64>,
     observer: Option<SchedulerObserver>,
 ) -> TaskRunRecord {
@@ -526,32 +840,27 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
                 attempt,
             },
         );
+        let heartbeat = TaskHeartbeat::new();
         let ctx = TaskAttemptContext {
             plan_id,
             task: task.clone(),
             attempt,
             excluded_agents: excluded_agents.clone(),
             dependency_outputs: dependency_outputs.clone(),
+            heartbeat: heartbeat.clone(),
         };
 
         let attempt_cancel = cancel.child_token();
         let fut = runner.run_attempt(ctx, attempt_cancel.clone());
 
-        let result = match timeout_secs {
-            Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    attempt_cancel.cancel();
-                    Err(TaskAttemptFailure {
-                        agent: None,
-                        message: format!("task timed out after {secs}s"),
-                        retryable: true,
-                        rate_limited: false,
-                    })
-                }
-            },
-            None => fut.await,
-        };
+        let result = run_attempt_with_watchdogs(
+            fut,
+            heartbeat,
+            attempt_cancel,
+            timeout_secs.map(Duration::from_secs),
+            idle_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis),
+        )
+        .await;
 
         match result {
             Ok(success) => {
@@ -636,6 +945,56 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
     }
 }
 
+async fn run_attempt_with_watchdogs(
+    fut: BoxFuture<'static, Result<TaskAttemptSuccess, TaskAttemptFailure>>,
+    heartbeat: TaskHeartbeat,
+    attempt_cancel: CancellationToken,
+    hard_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+) -> Result<TaskAttemptSuccess, TaskAttemptFailure> {
+    tokio::pin!(fut);
+
+    let hard_sleep = async {
+        match hard_timeout {
+            Some(dur) => tokio::time::sleep(dur).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(hard_sleep);
+
+    let idle_watchdog = async {
+        match idle_timeout {
+            Some(dur) => heartbeat.wait_for_stall(dur).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(idle_watchdog);
+
+    tokio::select! {
+        res = &mut fut => res,
+        _ = &mut hard_sleep => {
+            attempt_cancel.cancel();
+            let secs = hard_timeout.map(|d| d.as_secs()).unwrap_or(0);
+            Err(TaskAttemptFailure {
+                agent: None,
+                message: format!("task timed out after {secs}s"),
+                retryable: true,
+                rate_limited: false,
+            })
+        }
+        _ = &mut idle_watchdog => {
+            attempt_cancel.cancel();
+            let ms = idle_timeout.map(|d| d.as_millis()).unwrap_or(0);
+            Err(TaskAttemptFailure {
+                agent: None,
+                message: format!("task watchdog triggered: no progress for {ms}ms"),
+                retryable: true,
+                rate_limited: false,
+            })
+        }
+    }
+}
+
 fn mark_downstream_skipped(
     failed_id: &str,
     dependents: &HashMap<String, Vec<String>>,
@@ -680,7 +1039,8 @@ fn mark_downstream_skipped(
 mod tests {
     use super::*;
     use orchestra_planner::{TaskPlan, TaskPriority, validate_plan};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     struct MockRunner {
         fail_first_on: HashSet<String>,
@@ -702,11 +1062,6 @@ mod tests {
             let should_fail_first =
                 ctx.attempt == 1 && self.fail_first_on.contains(&ctx.task.id);
             let should_always_fail = self.always_fail.contains(&ctx.task.id);
-            let current_ref = unsafe_noop_counter();
-            let _ = current_ref;
-
-            // Decrement on completion inside async block via raw Arc not needed here since
-            // we capture the pointer cleanly via a small channel-free approach:
             self.current_concurrent.fetch_sub(1, Ordering::SeqCst);
 
             Box::pin(async move {
@@ -745,10 +1100,6 @@ mod tests {
         }
     }
 
-    fn unsafe_noop_counter() -> usize {
-        0
-    }
-
     #[tokio::test]
     async fn schedules_dag_with_reassignment_and_continue_independent_recovery() {
         let t1 = PlannedTask::new("t1", "Build base", "base");
@@ -785,6 +1136,7 @@ mod tests {
             default_timeout_secs: Some(5),
             failure_policy: FailurePolicy::ContinueIndependent,
             max_backoff_ms: Some(10),
+            ..SchedulerConfig::default()
         });
 
         let report = scheduler
@@ -806,5 +1158,359 @@ mod tests {
         assert_eq!(by_id["t2"].reassigned_from, vec![AgentKind::Codex]);
         assert_eq!(by_id["t3"].state, ScheduledTaskState::Failed);
         assert_eq!(by_id["t4"].state, ScheduledTaskState::Skipped);
+    }
+
+    struct ResourceTrackingRunner {
+        active_by_file: Arc<Mutex<HashMap<String, usize>>>,
+        max_writers_on_shared: Arc<AtomicUsize>,
+        max_readers_on_shared: Arc<AtomicUsize>,
+        max_total_concurrent: Arc<AtomicUsize>,
+        total_active: Arc<AtomicUsize>,
+    }
+
+    impl TaskRunner for ResourceTrackingRunner {
+        fn run_attempt(
+            &self,
+            ctx: TaskAttemptContext,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'static, Result<TaskAttemptSuccess, TaskAttemptFailure>> {
+            let active_by_file = Arc::clone(&self.active_by_file);
+            let max_writers = Arc::clone(&self.max_writers_on_shared);
+            let max_readers = Arc::clone(&self.max_readers_on_shared);
+            let max_total = Arc::clone(&self.max_total_concurrent);
+            let total_active = Arc::clone(&self.total_active);
+            let is_reader = ctx.task.sandbox == SandboxPolicy::ReadOnly;
+            let files: Vec<String> = ctx
+                .task
+                .affected_files
+                .iter()
+                .filter_map(|p| normalize_resource_path(p))
+                .collect();
+
+            Box::pin(async move {
+                let total = total_active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_total.fetch_max(total, Ordering::SeqCst);
+
+                {
+                    let mut guard = active_by_file.lock().unwrap();
+                    for f in &files {
+                        let c = guard.entry(f.clone()).or_insert(0);
+                        *c += 1;
+                        if f == "src/shared.rs" {
+                            if is_reader {
+                                max_readers.fetch_max(*c, Ordering::SeqCst);
+                            } else {
+                                max_writers.fetch_max(*c, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(45)).await;
+
+                {
+                    let mut guard = active_by_file.lock().unwrap();
+                    for f in &files {
+                        if let Some(c) = guard.get_mut(f) {
+                            *c = c.saturating_sub(1);
+                        }
+                    }
+                }
+                total_active.fetch_sub(1, Ordering::SeqCst);
+
+                Ok(TaskAttemptSuccess {
+                    agent: AgentKind::Codex,
+                    output: format!("ok:{}", ctx.task.id),
+                    duration_ms: 45,
+                    worktree: None,
+                    session_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rtos_resource_locks_serialize_conflicting_writers_and_allow_parallel_readers_and_disjoint_files()
+    {
+        // Two writers targeting the exact same file (with different path syntax ./ vs \)
+        let mut w1 = PlannedTask::new("w1", "Write shared 1", "edit");
+        w1.affected_files = vec!["./src/shared.rs".to_string()];
+        w1.sandbox = SandboxPolicy::WorkspaceWrite;
+
+        let mut w2 = PlannedTask::new("w2", "Write shared 2", "edit");
+        w2.affected_files = vec!["src\\shared.rs".to_string()];
+        w2.sandbox = SandboxPolicy::WorkspaceWrite;
+
+        // Disjoint writer must still run in parallel with w1
+        let mut w_other = PlannedTask::new("w_other", "Write other", "edit");
+        w_other.affected_files = vec!["src/other.rs".to_string()];
+        w_other.sandbox = SandboxPolicy::WorkspaceWrite;
+
+        // Two read-only readers on src/shared.rs depend on w1+w2 so they run together afterwards
+        let mut r1 = PlannedTask::new("r1", "Read shared 1", "inspect");
+        r1.dependencies = vec!["w1".to_string(), "w2".to_string()];
+        r1.affected_files = vec!["src/shared.rs".to_string()];
+        r1.sandbox = SandboxPolicy::ReadOnly;
+
+        let mut r2 = PlannedTask::new("r2", "Read shared 2", "inspect");
+        r2.dependencies = vec!["w1".to_string(), "w2".to_string()];
+        r2.affected_files = vec!["src/shared.rs".to_string()];
+        r2.sandbox = SandboxPolicy::ReadOnly;
+
+        let validated = validate_plan(TaskPlan {
+            plan_id: Uuid::new_v4(),
+            goal: "Resource locks".to_string(),
+            requirements: vec![],
+            constraints: vec![],
+            tasks: vec![w1, w2, w_other, r1, r2],
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        let runner = Arc::new(ResourceTrackingRunner {
+            active_by_file: Arc::new(Mutex::new(HashMap::new())),
+            max_writers_on_shared: Arc::new(AtomicUsize::new(0)),
+            max_readers_on_shared: Arc::new(AtomicUsize::new(0)),
+            max_total_concurrent: Arc::new(AtomicUsize::new(0)),
+            total_active: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let scheduler = DagScheduler::new(SchedulerConfig {
+            max_concurrency: 4,
+            default_max_retries: 0,
+            enforce_resource_locks: true,
+            ..SchedulerConfig::default()
+        });
+
+        let report = scheduler
+            .execute(&validated, Arc::clone(&runner), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(report.succeeded);
+        assert_eq!(
+            runner.max_writers_on_shared.load(Ordering::SeqCst),
+            1,
+            "overlapping writers must never run concurrently on the same file"
+        );
+        assert_eq!(
+            runner.max_readers_on_shared.load(Ordering::SeqCst),
+            2,
+            "read-only tasks must be allowed to share the same file concurrently"
+        );
+        assert!(
+            runner.max_total_concurrent.load(Ordering::SeqCst) >= 2,
+            "disjoint files must still run in parallel"
+        );
+    }
+
+    struct OrderRecordingRunner {
+        order: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TaskRunner for OrderRecordingRunner {
+        fn run_attempt(
+            &self,
+            ctx: TaskAttemptContext,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'static, Result<TaskAttemptSuccess, TaskAttemptFailure>> {
+            let order = Arc::clone(&self.order);
+            Box::pin(async move {
+                order.lock().unwrap().push(ctx.task.id.clone());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(TaskAttemptSuccess {
+                    agent: AgentKind::Codex,
+                    output: ctx.task.id,
+                    duration_ms: 5,
+                    worktree: None,
+                    session_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_inheritance_promotes_prerequisite_of_critical_task() {
+        // `a_prereq` is marked Low, but blocks `z_critical` (Critical).
+        // `m_unrelated` is High. With max_concurrency=1 and priority inheritance,
+        // `a_prereq` must inherit Critical and execute BEFORE `m_unrelated`.
+        let mut prereq = PlannedTask::new("a_prereq", "Low prereq", "prep");
+        prereq.priority = TaskPriority::Low;
+
+        let mut crit = PlannedTask::new("z_critical", "Critical task", "finish");
+        crit.dependencies = vec!["a_prereq".to_string()];
+        crit.priority = TaskPriority::Critical;
+
+        let mut high = PlannedTask::new("m_unrelated", "High unrelated", "other");
+        high.priority = TaskPriority::High;
+
+        let validated = validate_plan(TaskPlan {
+            plan_id: Uuid::new_v4(),
+            goal: "Priority inheritance".to_string(),
+            requirements: vec![],
+            constraints: vec![],
+            tasks: vec![prereq, crit, high],
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(OrderRecordingRunner {
+            order: Arc::clone(&order),
+        });
+        let scheduler = DagScheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            default_max_retries: 0,
+            enable_priority_inheritance: true,
+            ..SchedulerConfig::default()
+        });
+
+        let report = scheduler
+            .execute(&validated, runner, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(report.succeeded);
+        let ran = order.lock().unwrap().clone();
+        assert_eq!(
+            ran,
+            vec!["a_prereq", "z_critical", "m_unrelated"],
+            "prerequisite of a critical task must run before unrelated High task"
+        );
+    }
+
+    #[tokio::test]
+    async fn aging_prevents_starvation_of_low_priority_task() {
+        // A chain of newly arriving Normal tasks (n1 -> n2 -> n3 -> n4) alongside a Low task
+        // waiting since t=0, with max_concurrency=1 and aging_threshold=2.
+        // Without aging, each newly unlocked Normal task would preempt `z_low`, forcing it dead last.
+        // With aging_threshold=2, after two deferrals `z_low` reaches score 0 + 2/2 = 1 and wins
+        // over the freshly arrived `n3` (score 1, defer_count 0), running at index 2!
+        let n1 = PlannedTask::new("n1", "n1", "n1");
+        let mut n2 = PlannedTask::new("n2", "n2", "n2");
+        n2.dependencies = vec!["n1".to_string()];
+        let mut n3 = PlannedTask::new("n3", "n3", "n3");
+        n3.dependencies = vec!["n2".to_string()];
+        let mut n4 = PlannedTask::new("n4", "n4", "n4");
+        n4.dependencies = vec!["n3".to_string()];
+        let mut low = PlannedTask::new("z_low", "Low waiting task", "low");
+        low.priority = TaskPriority::Low;
+
+        let validated = validate_plan(TaskPlan {
+            plan_id: Uuid::new_v4(),
+            goal: "Aging anti-starvation".to_string(),
+            requirements: vec![],
+            constraints: vec![],
+            tasks: vec![n1, n2, n3, n4, low],
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(OrderRecordingRunner {
+            order: Arc::clone(&order),
+        });
+        let scheduler = DagScheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            default_max_retries: 0,
+            aging_threshold: 2,
+            ..SchedulerConfig::default()
+        });
+
+        let report = scheduler
+            .execute(&validated, runner, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(report.succeeded);
+        let ran = order.lock().unwrap().clone();
+        let low_pos = ran.iter().position(|id| id == "z_low").unwrap();
+        assert!(
+            low_pos < 4,
+            "aged low-priority task must advance before running dead last: {ran:?}"
+        );
+    }
+
+    struct WatchdogTestRunner {
+        stalled_was_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TaskRunner for WatchdogTestRunner {
+        fn run_attempt(
+            &self,
+            ctx: TaskAttemptContext,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'static, Result<TaskAttemptSuccess, TaskAttemptFailure>> {
+            let stalled_was_cancelled = Arc::clone(&self.stalled_was_cancelled);
+            Box::pin(async move {
+                if ctx.attempt == 1 {
+                    // Attempt 1 hangs silently without kicking the heartbeat.
+                    cancel.cancelled().await;
+                    stalled_was_cancelled.store(true, Ordering::SeqCst);
+                    return Err(TaskAttemptFailure {
+                        agent: Some(AgentKind::Codex),
+                        message: "cancelled after stall".to_string(),
+                        retryable: true,
+                        rate_limited: false,
+                    });
+                }
+
+                // Attempt 2 runs longer than idle_timeout (70ms) total (~130ms),
+                // but kicks the heartbeat every 25ms so the watchdog keeps it alive!
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    ctx.heartbeat.kick();
+                }
+                Ok(TaskAttemptSuccess {
+                    agent: AgentKind::Claude,
+                    output: "completed with heartbeats".to_string(),
+                    duration_ms: 125,
+                    worktree: None,
+                    session_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_watchdog_aborts_stalled_attempt_and_preserves_active_heartbeat_attempt() {
+        let task = PlannedTask::new("t1", "Watchdog task", "run");
+        let validated = validate_plan(TaskPlan {
+            plan_id: Uuid::new_v4(),
+            goal: "Watchdog test".to_string(),
+            requirements: vec![],
+            constraints: vec![],
+            tasks: vec![task],
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+        let stalled_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Arc::new(WatchdogTestRunner {
+            stalled_was_cancelled: Arc::clone(&stalled_cancelled),
+        });
+
+        let scheduler = DagScheduler::new(SchedulerConfig {
+            max_concurrency: 1,
+            default_max_retries: 1,
+            default_timeout_secs: Some(5),
+            default_idle_timeout_ms: Some(70),
+            max_backoff_ms: Some(10),
+            ..SchedulerConfig::default()
+        });
+
+        let started = Instant::now();
+        let report = scheduler
+            .execute(&validated, runner, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(report.succeeded, "{report:?}");
+        assert_eq!(report.tasks[0].attempts, 2);
+        assert_eq!(report.tasks[0].assigned_agent, Some(AgentKind::Claude));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "watchdog must fail stalled attempt long before the 5s hard timeout"
+        );
     }
 }

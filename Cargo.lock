@@ -741,6 +741,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "futures",
+ "orchestra-agent-api",
  "orchestra-events",
  "orchestra-executor",
  "orchestra-planner",

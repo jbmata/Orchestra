@@ -948,38 +948,38 @@ impl TaskRunner for RuntimeTaskRunner {
             req.excluded_agents = ctx.excluded_agents;
             req.forced_agent = Some(agent);
 
-            // Relay this run's agent events to the observer while it works.
-            let outcome = match &observer {
-                None => runtime.execute(req, cancel).await,
-                Some(tx) => {
-                    let mut bus = runtime.subscribe_events();
-                    let forward = |env: EventEnvelope| {
-                        if env.task_id == run_id {
-                            let _ = tx.send(SchedulerEvent::TaskActivity {
-                                task_id: ctx.task.id.clone(),
-                                event: env.event,
-                            });
-                        }
-                    };
-                    let exec = runtime.execute(req, cancel);
-                    tokio::pin!(exec);
-                    let outcome = loop {
-                        tokio::select! {
-                            out = &mut exec => break out,
-                            msg = bus.recv() => match msg {
-                                Ok(env) => forward(env),
-                                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                                Err(broadcast::error::RecvError::Closed) => break exec.await,
-                            },
-                        }
-                    };
-                    // `execute` publishes every event before returning; drain what is left.
-                    while let Ok(env) = bus.try_recv() {
-                        forward(env);
+            // Feed the RTOS progress watchdog on every streamed event for this attempt
+            // and relay activity to the observer when present.
+            let heartbeat = ctx.heartbeat;
+            heartbeat.kick();
+            let mut bus = runtime.subscribe_events();
+            let forward = |env: EventEnvelope| {
+                if env.task_id == run_id {
+                    heartbeat.kick();
+                    if let Some(tx) = &observer {
+                        let _ = tx.send(SchedulerEvent::TaskActivity {
+                            task_id: ctx.task.id.clone(),
+                            event: env.event,
+                        });
                     }
-                    outcome
                 }
             };
+            let exec = runtime.execute(req, cancel);
+            tokio::pin!(exec);
+            let outcome = loop {
+                tokio::select! {
+                    out = &mut exec => break out,
+                    msg = bus.recv() => match msg {
+                        Ok(env) => forward(env),
+                        Err(broadcast::error::RecvError::Lagged(_)) => heartbeat.kick(),
+                        Err(broadcast::error::RecvError::Closed) => break exec.await,
+                    },
+                }
+            };
+            // `execute` publishes every event before returning; drain what is left.
+            while let Ok(env) = bus.try_recv() {
+                forward(env);
+            }
 
             // Keep the worktree whenever it holds work for the user to review; only discard
             // worktrees the task left untouched.
