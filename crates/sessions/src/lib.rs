@@ -64,6 +64,10 @@ pub struct ConversationTurn {
     pub usage: Option<TokenUsage>,
     #[serde(default)]
     pub files_changed: Vec<String>,
+    /// True when recorded by an external orchestration step (Ágora or Multiagente DAG) so the
+    /// next direct chat turn injects this turn's summary even if reusing the same provider.
+    #[serde(default)]
+    pub requires_handoff: bool,
 }
 
 /// Logical multi-agent session that survives provider switching.
@@ -353,14 +357,14 @@ impl SessionManager {
         let needs_handoff = session
             .turns
             .last()
-            .is_some_and(|last| &last.agent != target_agent);
+            .is_some_and(|last| &last.agent != target_agent || last.requires_handoff);
         if !needs_handoff || max_recent_turns == 0 {
             return Ok(new_prompt.to_string());
         }
 
         let start = session.turns.len().saturating_sub(max_recent_turns);
         let mut buf = String::from(
-            "Context transferred from previous Orchestra turns (different agent provider):\n",
+            "Context transferred from previous Orchestra turns (different agent provider or orchestration step):\n",
         );
         for turn in &session.turns[start..] {
             let summary = truncate_chars(&turn.response, 400);
@@ -380,6 +384,35 @@ impl SessionManager {
         buf.push_str("\nCurrent task:\n");
         buf.push_str(new_prompt);
         Ok(buf)
+    }
+
+    /// Build a compact conversation history summary for planner or Ágora prompts sharing this session.
+    pub fn build_context_summary(
+        &self,
+        session_id: Uuid,
+        max_recent_turns: usize,
+    ) -> Option<String> {
+        let session = self.sessions.get(&session_id)?;
+        if session.turns.is_empty() || max_recent_turns == 0 {
+            return None;
+        }
+        let start = session.turns.len().saturating_sub(max_recent_turns);
+        let mut buf = String::from("Conversation history from the active Orchestra session:\n");
+        for turn in &session.turns[start..] {
+            buf.push_str(&format!(
+                "- [{}] User: {}\n  Assistant: {}\n",
+                turn.agent,
+                truncate_chars(&turn.prompt, 240),
+                truncate_chars(&turn.response, 500)
+            ));
+            if !turn.files_changed.is_empty() {
+                buf.push_str(&format!(
+                    "  Files changed: {}\n",
+                    turn.files_changed.join(", ")
+                ));
+            }
+        }
+        Some(buf)
     }
 
     /// Acquire per-session lock, reload latest on-disk state, merge changes, and replace atomically.
@@ -482,6 +515,7 @@ mod tests {
                 duration_ms: 1400,
                 usage: None,
                 files_changed: vec!["src/parser.rs".to_string()],
+                requires_handoff: false,
             },
         )
         .unwrap();
@@ -530,6 +564,7 @@ mod tests {
                     duration_ms: 10,
                     usage: None,
                     files_changed: vec![],
+                    requires_handoff: false,
                 },
             )
             .unwrap();
@@ -546,6 +581,7 @@ mod tests {
                     duration_ms: 12,
                     usage: None,
                     files_changed: vec![],
+                    requires_handoff: false,
                 },
             )
             .unwrap();

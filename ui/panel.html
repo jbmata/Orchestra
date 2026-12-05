@@ -8,27 +8,153 @@
   <title>Orchestra</title>
 </head>
 <body>
-  <header><div class="brand">O<span>Orchestra</span></div><span class="badge">Solo lectura</span></header>
-  <main>
-    <p id="workspace" class="workspace">Conectando con el proyecto…</p>
-    <section aria-labelledby="agents-title">
-      <div class="section-heading"><h1 id="agents-title">Agentes locales</h1><button id="detect" type="button" disabled>Detectar</button></div>
-      <ul id="agents" aria-live="polite"><li>Conectando con el motor…</li></ul>
-    </section>
-    <section aria-labelledby="task-title">
-      <h2 id="task-title">Nueva tarea</h2>
-      <label for="provider">Proveedor</label>
-      <select id="provider" disabled><option value="">Selección automática</option></select>
-      <label for="prompt">Qué quieres revisar</label>
-      <textarea id="prompt" rows="5" placeholder="Explica la estructura de este proyecto…" disabled></textarea>
-      <div class="actions"><button id="run" class="primary" type="button" disabled>Ejecutar</button><button id="cancel" type="button" disabled>Detener</button><span class="hint">Ctrl / ⌘ + Enter</span></div>
-    </section>
-    <section aria-labelledby="response-title">
-      <div class="section-heading"><h2 id="response-title">Respuesta</h2><span id="status" role="status" aria-live="polite">Conectando…</span></div>
-      <pre id="response" tabindex="0" aria-label="Respuesta del agente">La respuesta aparecerá aquí.</pre>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 512 512" fill="none">
+            <g transform="translate(0, 12)">
+              <path fill="currentColor" d="M 130 356 A 126 126 0 0 1 382 356 L 346 356 A 90 90 0 0 0 166 356 Z"/>
+              <path fill="currentColor" d="M 56 356 A 200 200 0 0 1 237 156.90 L 237 193.10 A 164 164 0 0 0 92 356 Z"/>
+              <path fill="currentColor" d="M 275 156.90 A 200 200 0 0 1 456 356 L 420 356 A 164 164 0 0 0 275 193.10 Z"/>
+            </g>
+          </svg>
+        </span>
+        <span class="brand-name">Orchestra</span>
+      </div>
+      <span id="workspace" class="workspace-pill" title="Proyecto actual">Conectando…</span>
+    </div>
+    <div class="topbar-actions">
+      <div id="agent-dots" class="agent-pills" aria-label="Estado real de los agentes locales"></div>
+      <span id="mode-badge" class="badge">Solo lectura</span>
+      <button id="new-chat" class="icon-btn" type="button" title="Nueva conversación" aria-label="Nueva conversación">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button id="settings-toggle" class="icon-btn" type="button" title="Configuración e instalación de agentes" aria-label="Configuración" aria-expanded="false" aria-controls="settings-drawer">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .69.4 1.31 1.02 1.59.16.07.33.11.51.11H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <aside id="settings-drawer" class="settings-drawer" aria-label="Configuración de Orchestra" hidden>
+    <div class="settings-header">
+      <h2>Configuración</h2>
+      <button id="settings-close" class="ghost-btn" type="button">Cerrar</button>
+    </div>
+    <div class="settings-grid">
+      <section class="settings-block">
+        <div class="settings-block-head">
+          <div>
+            <h3>Agentes CLI locales</h3>
+            <span id="agents-updated" class="settings-sub">Comprobando…</span>
+          </div>
+          <button id="detect" class="ghost-btn" type="button" disabled>Detectar</button>
+        </div>
+        <ul id="agents" class="agents-list" aria-live="polite">
+          <li>Conectando con el motor…</li>
+        </ul>
+      </section>
+
+      <section class="settings-block">
+        <h3>Ejecución y seguridad</h3>
+        <label class="field">
+          <span>Permisos del espacio de trabajo</span>
+          <select id="setting-sandbox">
+            <option value="read-only">Solo lectura (seguro)</option>
+            <option value="workspace-write">Permitir cambios en el proyecto</option>
+          </select>
+        </label>
+        <label class="toggle-field">
+          <input id="setting-worktrees" type="checkbox" checked>
+          <span>Worktrees Git aislados por hilo (Multiagente)</span>
+        </label>
+        <label class="toggle-field">
+          <input id="setting-scope" type="checkbox" checked>
+          <span>Ámbito estricto de archivos (Scope Gate)</span>
+        </label>
+        <label class="field">
+          <span>Modelo personalizado (opcional)</span>
+          <input id="setting-custom-model" type="text" placeholder="Ej.: gpt-5.3-codex, claude-opus-4-1">
+        </label>
+      </section>
+
+      <section class="settings-block">
+        <h3>Multiagente y Ágora</h3>
+        <div class="field-row">
+          <label class="field">
+            <span>Rondas de Ágora</span>
+            <select id="setting-rounds">
+              <option value="1">1 ronda</option>
+              <option value="2" selected>2 rondas</option>
+              <option value="3">3 rondas</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Concurrencia máx.</span>
+            <input id="setting-concurrency" type="number" min="1" max="6" value="3">
+          </label>
+          <label class="field">
+            <span>Watchdog (seg.)</span>
+            <input id="setting-idle" type="number" min="15" max="600" value="60">
+          </label>
+        </div>
+        <p class="settings-note">Todo comparte el mismo hilo de conversación. Ágora siempre delibera en solo lectura; Instalar y Login abren la terminal oficial en VS Code.</p>
+      </section>
+    </div>
+  </aside>
+
+  <main id="timeline" class="timeline" aria-live="polite">
+    <section id="empty-state" class="empty-state">
+      <h1>¿En qué trabajamos hoy?</h1>
+      <p>Escribe en un único chat continuo: <strong>Auto</strong> usa 1 agente en preguntas rápidas y despliega un <strong>grafo multiagente</strong> si la tarea tiene varios frentes; también puedes pulsar <strong>Debatir en Ágora</strong> sobre cualquier respuesta.</p>
     </section>
   </main>
-  <footer>Orchestra local · tus CLI autenticados · sin claves de API</footer>
+
+  <footer class="composer-shell">
+    <div class="composer-card">
+      <div class="composer-top">
+        <div class="mode-pills" role="tablist" aria-label="Cómo ejecutar este turno">
+          <button id="mode-auto" class="mode-pill active" type="button" role="tab" aria-selected="true" data-mode="auto">Auto</button>
+          <button id="mode-single" class="mode-pill" type="button" role="tab" aria-selected="false" data-mode="single">1 agente</button>
+          <button id="mode-parallel" class="mode-pill" type="button" role="tab" aria-selected="false" data-mode="parallel">Paralelo</button>
+          <button id="mode-agora" class="mode-pill" type="button" role="tab" aria-selected="false" data-mode="agora">Ágora</button>
+        </div>
+        <span id="status" class="status-text" role="status" aria-live="polite">Conectando…</span>
+      </div>
+
+      <textarea id="prompt" rows="2" placeholder="Escribe tu mensaje… (Auto escala a grafo multiagente cuando conviene)" disabled></textarea>
+
+      <div class="composer-bar">
+        <div class="chips">
+          <select id="model-select" class="chip-select" aria-label="Agente y modelo" disabled>
+            <option value="">Modelo: Auto</option>
+          </select>
+          <select id="effort-select" class="chip-select" aria-label="Nivel de razonamiento" disabled>
+            <option value="">Razonamiento: Auto</option>
+            <option value="low">Razonamiento: Bajo</option>
+            <option value="medium">Razonamiento: Medio</option>
+            <option value="high">Razonamiento: Alto</option>
+            <option value="max">Razonamiento: Máx</option>
+          </select>
+        </div>
+
+        <button id="send-stop" class="send-btn" type="button" disabled title="Enviar" aria-label="Enviar">
+          <svg id="icon-send" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 13V3.5M8 3.5L3.8 7.7M8 3.5L12.2 7.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg id="icon-stop" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" hidden>
+            <rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </footer>
+
   <script nonce="{{nonce}}" src="{{bridgeUri}}"></script>
   <script nonce="{{nonce}}" type="module" src="{{panelUri}}"></script>
 </body>

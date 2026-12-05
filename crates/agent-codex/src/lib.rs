@@ -102,6 +102,17 @@ impl CodexAdapter {
             args.push(model.clone());
         }
 
+        if let Some(effort) = request.reasoning_effort {
+            let level = match effort {
+                orchestra_agent_api::ReasoningEffort::Low => "low",
+                orchestra_agent_api::ReasoningEffort::Medium => "medium",
+                orchestra_agent_api::ReasoningEffort::High => "high",
+                orchestra_agent_api::ReasoningEffort::Max => "xhigh",
+            };
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort={level}"));
+        }
+
         match request.sandbox {
             SandboxPolicy::ReadOnly => {
                 args.push("--sandbox".to_string());
@@ -856,6 +867,7 @@ mod tests {
     fn builds_exec_and_resume_arguments_matching_codex_cli() {
         let mut req = TaskExecutionRequest::new("Fix tests", PathBuf::from("/repo"));
         req.model = Some("gpt-5.3-codex".to_string());
+        req.reasoning_effort = Some(orchestra_agent_api::ReasoningEffort::Max);
         req.sandbox = SandboxPolicy::WorkspaceWrite;
 
         let args = CodexAdapter::build_exec_args(&req);
@@ -869,6 +881,8 @@ mod tests {
                 "/repo",
                 "--model",
                 "gpt-5.3-codex",
+                "-c",
+                "model_reasoning_effort=xhigh",
                 "--sandbox",
                 "workspace-write",
                 "Fix tests",

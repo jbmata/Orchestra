@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "publisher": "orchestra-local",
   "license": "Apache-2.0",
+  "icon": "media/orchestra-icon.png",
   "engines": { "vscode": "^1.100.0" },
   "categories": ["Other"],
   "main": "./out/vscode-extension/src/extension.js",
@@ -14,7 +15,40 @@
     "virtualWorkspaces": { "supported": false }
   },
   "contributes": {
-    "commands": [{ "command": "orchestra.open", "title": "Orchestra: Abrir panel" }],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "orchestra",
+          "title": "Orchestra",
+          "icon": "media/orchestra-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "orchestra": [
+        {
+          "type": "webview",
+          "id": "orchestra.sidebar",
+          "name": "Orchestra"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "orchestra.open",
+        "title": "Orchestra: Abrir panel en pestaña",
+        "icon": "$(link-external)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "orchestra.open",
+          "when": "view == orchestra.sidebar",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "Orchestra",
       "properties": {

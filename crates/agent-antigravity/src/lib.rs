@@ -84,6 +84,10 @@ impl AntigravityAdapter {
             args.push("--model".to_string());
             args.push(model.clone());
         }
+        if let Some(effort) = request.reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
         match request.sandbox {
             SandboxPolicy::ReadOnly => {
                 args.push("--mode".to_string());
@@ -683,9 +687,11 @@ mod tests {
         req.sandbox = SandboxPolicy::WorkspaceWrite;
         req.provider_session_id = Some("conv-7".to_string());
         req.model = Some("gemini-3-pro".to_string());
+        req.reasoning_effort = Some(orchestra_agent_api::ReasoningEffort::Medium);
         let args = AntigravityAdapter::build_exec_args(&req);
         assert!(args.windows(2).any(|w| w == ["--conversation", "conv-7"]));
         assert!(args.windows(2).any(|w| w == ["--model", "gemini-3-pro"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "medium"]));
         assert!(args.windows(2).any(|w| w == ["--mode", "accept-edits"]));
 
         req.sandbox = SandboxPolicy::FullAccess;

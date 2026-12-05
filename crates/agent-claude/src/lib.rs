@@ -67,6 +67,11 @@ impl ClaudeAdapter {
             args.push(model.clone());
         }
 
+        if let Some(effort) = request.reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
+        }
+
         match request.sandbox {
             SandboxPolicy::ReadOnly => {
                 args.push("--permission-mode".to_string());
@@ -817,6 +822,7 @@ mod tests {
     fn builds_headless_stream_json_and_resume_args() {
         let mut req = TaskExecutionRequest::new("Refactor auth", PathBuf::from("/repo"));
         req.model = Some("claude-sonnet-4-5".to_string());
+        req.reasoning_effort = Some(orchestra_agent_api::ReasoningEffort::High);
         req.sandbox = SandboxPolicy::ReadOnly;
         req.provider_session_id = Some("sess-claude-9".to_string());
 
@@ -834,6 +840,8 @@ mod tests {
                 "--include-partial-messages",
                 "--model",
                 "claude-sonnet-4-5",
+                "--effort",
+                "high",
                 "--permission-mode",
                 "plan",
             ]

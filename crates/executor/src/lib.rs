@@ -91,7 +91,8 @@ pub fn background_command(program: impl AsRef<OsStr>) -> std::process::Command {
     }
 }
 
-/// Resolve a CLI executable either from an explicit path override or `PATH`.
+/// Resolve a CLI executable either from an explicit path override, `PATH`, or common user-level
+/// installer directories on Windows (so CLIs installed while the server is running are found).
 pub fn resolve_binary(binary_name: &str, explicit_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(override_path) = explicit_override {
         if override_path.exists() {
@@ -102,7 +103,33 @@ pub fn resolve_binary(binary_name: &str, explicit_override: Option<&Path>) -> Op
         }
         return None;
     }
-    which::which(binary_name).ok()
+    if let Ok(found) = which::which(binary_name) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            search_dirs.push(PathBuf::from(profile).join(".local").join("bin"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            search_dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            search_dirs.push(local.join("agy").join("bin"));
+            search_dirs.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
+        }
+        for dir in search_dirs {
+            for ext in ["exe", "cmd", "bat"] {
+                let candidate = dir.join(format!("{binary_name}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Errors produced while launching or managing external CLI subprocesses.

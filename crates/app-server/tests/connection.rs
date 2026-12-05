@@ -1,7 +1,8 @@
 use futures::future::BoxFuture;
 use orchestra_agent_api::{
     AgentBackend, AgentCapabilities, AgentError, AuthStatus, CliAvailability, CreateSessionRequest,
-    LoginInstruction, SandboxPolicy, SessionHandle, TaskExecutionRequest, TaskExecutionResult,
+    LoginInstruction, ReasoningEffort, SandboxPolicy, SessionHandle, TaskExecutionRequest,
+    TaskExecutionResult,
 };
 use orchestra_agent_codex::CodexAdapter;
 use orchestra_events::{AgentEvent, AgentKind};
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,10 +22,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Default)]
+struct RecordedRequest {
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    sandbox: Option<SandboxPolicy>,
+}
+
 struct MockBackend {
     base: CodexAdapter,
     workspace: PathBuf,
     cancelled: Arc<AtomicBool>,
+    allow_write: bool,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
 impl AgentBackend for MockBackend {
@@ -78,9 +88,40 @@ impl AgentBackend for MockBackend {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<TaskExecutionResult, AgentError>> {
         let cancelled = self.cancelled.clone();
+        let allow_write = self.allow_write;
+        let recorded = self.recorded.clone();
         Box::pin(async move {
             assert_eq!(req.working_dir, self.workspace);
-            assert_eq!(req.sandbox, SandboxPolicy::ReadOnly);
+            if !allow_write {
+                assert_eq!(req.sandbox, SandboxPolicy::ReadOnly);
+            }
+            recorded.lock().unwrap().push(RecordedRequest {
+                model: req.model.clone(),
+                effort: req.reasoning_effort,
+                sandbox: Some(req.sandbox),
+            });
+            if req.prompt.contains("\"tasks\"") && req.prompt.contains("\"goal\"") {
+                let plan_json = json!({
+                    "goal": "Implementar feature",
+                    "tasks": [
+                        {"id": "a", "title": "API", "description": "Diseñar API", "dependencies": [], "affected_files": ["src/api.rs"], "sandbox": "read-only"},
+                        {"id": "b", "title": "UI", "description": "Diseñar UI", "dependencies": [], "affected_files": ["src/ui.rs"], "sandbox": "read-only"},
+                        {"id": "c", "title": "Integración", "description": "Unir API y UI", "dependencies": ["a", "b"], "affected_files": ["src/main.rs"], "sandbox": "read-only"}
+                    ]
+                })
+                .to_string();
+                return Ok(TaskExecutionResult {
+                    task_id: req.task_id,
+                    agent: AgentKind::Codex,
+                    provider_session_id: None,
+                    final_text: plan_json,
+                    usage: None,
+                    duration_ms: 1,
+                    exit_code: 0,
+                    rate_limited: false,
+                    cancelled: false,
+                });
+            }
             tx.send(AgentEvent::TextDelta {
                 text: "acción 🦀".into(),
             })
@@ -116,6 +157,8 @@ impl AgentBackend for MockBackend {
 }
 
 type Reader = BufReader<ReadHalf<DuplexStream>>;
+type ServerHandle = tokio::task::JoinHandle<std::io::Result<()>>;
+type RecordedRequests = Arc<Mutex<Vec<RecordedRequest>>>;
 
 async fn send(writer: &mut WriteHalf<DuplexStream>, id: u32, method: &str, params: Value) {
     writer
@@ -149,19 +192,19 @@ async fn response(reader: &mut Reader, id: u32) -> Value {
     }
 }
 
-fn launch(
+fn launch_with(
     workspace: PathBuf,
     cancelled: Arc<AtomicBool>,
-) -> (
-    Reader,
-    WriteHalf<DuplexStream>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
+    allow_write: bool,
+) -> (Reader, WriteHalf<DuplexStream>, ServerHandle, RecordedRequests) {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = OrchestraRuntime::empty(None, RouterConfig::default()).unwrap();
     runtime.register_backend(Arc::new(MockBackend {
         base: CodexAdapter::new(),
         workspace: workspace.clone(),
         cancelled,
+        allow_write,
+        recorded: recorded.clone(),
     }));
     let (client, server) = tokio::io::duplex(128);
     let (read, write) = tokio::io::split(client);
@@ -172,7 +215,19 @@ fn launch(
         BufReader::new(server_read),
         server_write,
     ));
-    (BufReader::new(read), write, task)
+    (BufReader::new(read), write, task, recorded)
+}
+
+fn launch(
+    workspace: PathBuf,
+    cancelled: Arc<AtomicBool>,
+) -> (
+    Reader,
+    WriteHalf<DuplexStream>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let (r, w, t, _) = launch_with(workspace, cancelled, false);
+    (r, w, t)
 }
 
 async fn initialize(reader: &mut Reader, writer: &mut WriteHalf<DuplexStream>) {
@@ -329,6 +384,197 @@ async fn a_slow_reader_is_notified_of_lost_deltas_and_gets_the_final_text() {
         }
     }
     assert!(warned);
+    write.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn forwards_model_effort_and_sandbox_on_tasks_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut read, mut write, server, recorded) =
+        launch_with(temp.path().canonicalize().unwrap(), Arc::default(), true);
+    initialize(&mut read, &mut write).await;
+    send(
+        &mut write,
+        2,
+        "tasks/start",
+        json!({
+            "prompt": "analiza",
+            "agent": "codex",
+            "model": "gpt-5.3-codex",
+            "effort": "high",
+            "sandbox": "workspace-write"
+        }),
+    )
+    .await;
+    response(&mut read, 2).await;
+    loop {
+        let notice = receive(&mut read).await;
+        if notice["params"]["type"] == "finished" {
+            break;
+        }
+    }
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(reqs[0].effort, Some(ReasoningEffort::High));
+        assert_eq!(reqs[0].sandbox, Some(SandboxPolicy::WorkspaceWrite));
+    }
+    write.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn agora_start_deliberates_read_only_and_emits_synthesis() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut read, mut write, server, recorded) =
+        launch_with(temp.path().canonicalize().unwrap(), Arc::default(), false);
+    initialize(&mut read, &mut write).await;
+    send(
+        &mut write,
+        2,
+        "agora/start",
+        json!({"prompt": "Diseñar caché", "rounds": 1, "effort": "medium"}),
+    )
+    .await;
+    let started = response(&mut read, 2).await;
+    assert!(started["result"]["run_id"].is_string());
+
+    let mut saw_agora = false;
+    loop {
+        let notice = receive(&mut read).await;
+        if notice["params"]["type"] == "agora_completed" {
+            saw_agora = true;
+            assert_eq!(notice["params"]["proposal"], "Diseñar caché");
+            assert_eq!(notice["params"]["synthesis"], "acción 🦀 completa");
+            assert!(!notice["params"]["rounds"].as_array().unwrap().is_empty());
+        }
+        if notice["params"]["type"] == "finished" {
+            assert_eq!(notice["params"]["text"], "acción 🦀 completa");
+            break;
+        }
+    }
+    assert!(saw_agora);
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.sandbox == Some(SandboxPolicy::ReadOnly))
+    );
+    write.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn plan_start_emits_graph_nodes_and_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut read, mut write, server, _) =
+        launch_with(temp.path().canonicalize().unwrap(), Arc::default(), false);
+    initialize(&mut read, &mut write).await;
+    send(
+        &mut write,
+        2,
+        "plan/start",
+        json!({
+            "prompt": "Implementar feature",
+            "sandbox": "read-only",
+            "use_worktrees": false,
+            "effort": "low"
+        }),
+    )
+    .await;
+    let started = response(&mut read, 2).await;
+    assert!(started["result"]["run_id"].is_string());
+
+    let mut saw_graph_started = false;
+    let mut completed_nodes = Vec::new();
+    loop {
+        let notice = receive(&mut read).await;
+        match notice["params"]["type"].as_str() {
+            Some("graph_started") => {
+                saw_graph_started = true;
+                let nodes = notice["params"]["nodes"].as_array().unwrap();
+                assert_eq!(nodes.len(), 3);
+                assert_eq!(nodes[2]["dependencies"], json!(["a", "b"]));
+                assert_eq!(nodes[2]["wave"], 1);
+            }
+            Some("graph_node_updated") => {
+                if notice["params"]["state"] == "completed" {
+                    completed_nodes.push(notice["params"]["node_id"].as_str().unwrap().to_string());
+                }
+            }
+            Some("finished") => {
+                assert!(notice["params"]["error"].is_null());
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_graph_started);
+    completed_nodes.sort();
+    assert_eq!(completed_nodes, vec!["a", "b", "c"]);
+    write.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn auto_mode_escalates_to_graph_and_shares_session_with_agora() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut read, mut write, server, _) =
+        launch_with(temp.path().canonicalize().unwrap(), Arc::default(), false);
+    initialize(&mut read, &mut write).await;
+
+    send(
+        &mut write,
+        2,
+        "tasks/start",
+        json!({
+            "prompt": "Implementa API y UI en paralelo",
+            "mode": "auto",
+            "sandbox": "read-only",
+            "use_worktrees": false
+        }),
+    )
+    .await;
+    response(&mut read, 2).await;
+
+    let mut saw_graph = false;
+    let shared_session = loop {
+        let notice = receive(&mut read).await;
+        if notice["params"]["type"] == "graph_started" {
+            saw_graph = true;
+        }
+        if notice["params"]["type"] == "finished" {
+            assert!(notice["params"]["error"].is_null());
+            break notice["params"]["session_id"].as_str().map(str::to_string);
+        }
+    };
+    assert!(saw_graph);
+    let sid = shared_session.expect("auto graph must persist and return session_id");
+
+    // Continue the exact same session_id in Ágora (strictly read-only).
+    send(
+        &mut write,
+        3,
+        "agora/start",
+        json!({
+            "prompt": "Debate la arquitectura resultante",
+            "rounds": 1,
+            "session_id": sid
+        }),
+    )
+    .await;
+    response(&mut read, 3).await;
+    loop {
+        let notice = receive(&mut read).await;
+        if notice["params"]["type"] == "finished" {
+            assert_eq!(notice["params"]["session_id"].as_str(), Some(sid.as_str()));
+            break;
+        }
+    }
+
     write.shutdown().await.unwrap();
     server.await.unwrap().unwrap();
 }

@@ -227,6 +227,51 @@ impl PolicyEngine {
             reason: "path is within workspace root".to_string(),
         }
     }
+
+    /// Enforce both workspace/credential boundaries and an explicit per-task `affected_files` write scope.
+    /// An empty `allowed_files` slice imposes no extra per-file restriction beyond `evaluate_path`.
+    pub fn evaluate_write_scope(
+        &self,
+        workspace_root: &Path,
+        candidate: &Path,
+        allowed_files: &[String],
+    ) -> PolicyEvaluation {
+        let base = self.evaluate_path(workspace_root, candidate);
+        if base.decision != PolicyDecision::Allow || allowed_files.is_empty() {
+            return base;
+        }
+
+        let resolved_root =
+            fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        let resolved_cand = if candidate.is_absolute() {
+            fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
+        } else {
+            fs::canonicalize(workspace_root.join(candidate))
+                .unwrap_or_else(|_| resolved_root.join(candidate))
+        };
+
+        let rel = resolved_cand
+            .strip_prefix(&resolved_root)
+            .unwrap_or(candidate);
+        let rel_str = rel.to_string_lossy();
+        if path_matches_scope(&rel_str, allowed_files) {
+            PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                matched_rule: None,
+                reason: "path is within task affected_files scope".to_string(),
+            }
+        } else {
+            PolicyEvaluation {
+                decision: PolicyDecision::Deny,
+                matched_rule: Some("outside_task_scope".to_string()),
+                reason: format!(
+                    "write to '{}' is outside task affected_files scope ({})",
+                    rel_str.replace('\\', "/"),
+                    allowed_files.join(", ")
+                ),
+            }
+        }
+    }
 }
 
 /// Strips sensitive or hazardous inherited variables before spawning external CLI subprocesses.
@@ -510,6 +555,204 @@ impl WorktreeManager {
         git_run(&source_repo, args)?;
         Ok(())
     }
+
+    /// Return the current `HEAD` commit SHA inside `worktree_root`.
+    pub fn head_sha(&self, worktree_root: &Path) -> Result<String, SandboxError> {
+        git_stdout(worktree_root, ["rev-parse", "HEAD"])
+    }
+
+    /// Package any uncommitted or untracked changes inside `worktree` into a local snapshot commit
+    /// (without touching the user's main branch). Returns `Ok(Some(head_sha))` whenever the
+    /// worktree has new commits relative to its creation `head_sha`, or `Ok(None)` if untouched.
+    pub fn commit_snapshot(
+        &self,
+        worktree: &ManagedWorktree,
+        message: &str,
+    ) -> Result<Option<String>, SandboxError> {
+        let status = git_stdout(&worktree.root, ["status", "--porcelain"])?;
+        if !status.is_empty() {
+            git_run(&worktree.root, ["add", "-A"])?;
+            git_run(
+                &worktree.root,
+                [
+                    "-c",
+                    "user.name=Orchestra",
+                    "-c",
+                    "user.email=orchestra@local",
+                    "commit",
+                    "--no-gpg-sign",
+                    "-m",
+                    message,
+                ],
+            )?;
+        }
+        let head = git_stdout(&worktree.root, ["rev-parse", "HEAD"])?;
+        if head != worktree.head_sha {
+            Ok(Some(head))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Merge additional upstream task snapshot commits into `worktree` (used when a task depends
+    /// on multiple parallel upstream tasks that modified files). Aborts cleanly on conflict and
+    /// reports the conflicting file paths.
+    pub fn merge_commits(
+        &self,
+        worktree: &ManagedWorktree,
+        commits: &[String],
+    ) -> Result<(), SandboxError> {
+        for sha in commits {
+            let merge_res = git_run(
+                &worktree.root,
+                [
+                    "-c",
+                    "user.name=Orchestra",
+                    "-c",
+                    "user.email=orchestra@local",
+                    "merge",
+                    "--no-edit",
+                    "--no-gpg-sign",
+                    sha.as_str(),
+                ],
+            );
+            if let Err(err) = merge_res {
+                let conflicts = git_stdout(&worktree.root, ["diff", "--name-only", "--diff-filter=U"])
+                    .unwrap_or_default();
+                let _ = git_run(&worktree.root, ["merge", "--abort"]);
+                if !conflicts.is_empty() {
+                    let files: Vec<&str> = conflicts.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                    return Err(SandboxError::Worktree(format!(
+                        "merge conflict while inheriting upstream commit {sha} on files: {}",
+                        files.join(", ")
+                    )));
+                }
+                return Err(SandboxError::Worktree(format!(
+                    "failed to merge upstream commit {sha}: {err}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return all repository-relative paths created, modified, or deleted in `worktree` relative to
+    /// its initial `head_sha` (covering both committed and uncommitted/untracked edits).
+    pub fn changed_files_since_base(
+        &self,
+        worktree: &ManagedWorktree,
+    ) -> Result<Vec<String>, SandboxError> {
+        let mut files = std::collections::BTreeSet::new();
+
+        let tracked = git_stdout(&worktree.root, ["diff", "--name-only", worktree.head_sha.as_str()])?;
+        for line in tracked.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.replace('\\', "/"));
+            }
+        }
+
+        let untracked = git_stdout(
+            &worktree.root,
+            ["ls-files", "--others", "--exclude-standard"],
+        )?;
+        for line in untracked.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.replace('\\', "/"));
+            }
+        }
+
+        Ok(files.into_iter().collect())
+    }
+
+    /// Return the sorted list of files changed in `worktree` that fall outside `allowed_files`.
+    /// When `allowed_files` is empty, no scope restriction is applied (returns an empty `Vec`).
+    pub fn out_of_scope_files(
+        &self,
+        worktree: &ManagedWorktree,
+        allowed_files: &[String],
+    ) -> Result<Vec<String>, SandboxError> {
+        if allowed_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changed = self.changed_files_since_base(worktree)?;
+        Ok(changed
+            .into_iter()
+            .filter(|path| !path_matches_scope(path, allowed_files))
+            .collect())
+    }
+
+    /// Apply changes from a managed worktree path or snapshot commit SHA onto `target_cwd`'s
+    /// working tree without committing (`git cherry-pick --no-commit`), returning the resolved SHA.
+    pub fn apply_commit_to_repo(
+        &self,
+        target_cwd: &Path,
+        commit_or_worktree: &str,
+    ) -> Result<String, SandboxError> {
+        let target_repo = git_repo_root(target_cwd)?;
+        let candidate_path = Path::new(commit_or_worktree);
+        let resolved_sha = if candidate_path.is_dir() {
+            git_stdout(candidate_path, ["rev-parse", "--verify", "HEAD^{commit}"])?
+        } else {
+            git_stdout(
+                &target_repo,
+                ["rev-parse", "--verify", &format!("{commit_or_worktree}^{{commit}}")],
+            )?
+        };
+
+        let pick = git_run(&target_repo, ["cherry-pick", "--no-commit", resolved_sha.as_str()]);
+        if let Err(err) = pick {
+            let conflicts = git_stdout(&target_repo, ["diff", "--name-only", "--diff-filter=U"])
+                .unwrap_or_default();
+            if !conflicts.is_empty() {
+                let files: Vec<&str> = conflicts.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                return Err(SandboxError::Worktree(format!(
+                    "conflicts applying {resolved_sha} to {}: {} (resolve manually or run `git cherry-pick --abort`)",
+                    target_repo.display(),
+                    files.join(", ")
+                )));
+            }
+            return Err(SandboxError::Worktree(format!(
+                "failed to apply {resolved_sha}: {err}"
+            )));
+        }
+        Ok(resolved_sha)
+    }
+}
+
+fn normalize_scope_path(raw: &str) -> Option<String> {
+    let mut normalized = raw.trim().replace('\\', "/");
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let canonical = trimmed.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let canonical = trimmed.to_string();
+    Some(canonical)
+}
+
+pub fn path_matches_scope(changed_rel_path: &str, allowed_files: &[String]) -> bool {
+    let Some(changed) = normalize_scope_path(changed_rel_path) else {
+        return false;
+    };
+    allowed_files.iter().any(|allowed| {
+        let Some(entry) = normalize_scope_path(allowed) else {
+            return false;
+        };
+        if changed == entry {
+            return true;
+        }
+        // Allow directory-prefix declarations (e.g. `crates/foo` or `crates/foo/`).
+        changed.starts_with(&format!("{entry}/"))
+    })
 }
 
 fn hardened_git_command(cwd: &Path) -> std::process::Command {
@@ -672,5 +915,92 @@ mod tests {
         git_run(&committed.root, ["add", "."]).unwrap();
         git_run(&committed.root, ["commit", "-m", "agent change"]).unwrap();
         assert!(mgr.has_pending_work(&committed).unwrap());
+    }
+
+    #[test]
+    fn snapshot_merge_scope_gate_and_apply_work_end_to_end() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git_run(&repo, ["init"]).unwrap();
+        git_run(&repo, ["config", "user.email", "test@example.com"]).unwrap();
+        git_run(&repo, ["config", "user.name", "Test User"]).unwrap();
+        fs::write(repo.join("src/base.txt"), "base\n").unwrap();
+        git_run(&repo, ["add", "."]).unwrap();
+        git_run(&repo, ["commit", "-m", "init"]).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("worktrees"));
+
+        // Task A creates src/a.txt and snapshots it.
+        let wt_a = mgr.create(&repo, Some("a"), None).unwrap();
+        fs::write(wt_a.root.join("src/a.txt"), "from A\n").unwrap();
+        assert!(
+            mgr.out_of_scope_files(&wt_a, &["src/a.txt".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mgr.out_of_scope_files(&wt_a, &["src/only_other.txt".to_string()])
+                .unwrap(),
+            vec!["src/a.txt".to_string()]
+        );
+        let sha_a = mgr
+            .commit_snapshot(&wt_a, "orchestra(task:a)")
+            .unwrap()
+            .expect("snapshot commit for A");
+
+        // Parallel Task B creates src/b.txt from base HEAD and snapshots it.
+        let wt_b = mgr.create(&repo, Some("b"), None).unwrap();
+        fs::write(wt_b.root.join("src/b.txt"), "from B\n").unwrap();
+        let sha_b = mgr
+            .commit_snapshot(&wt_b, "orchestra(task:b)")
+            .unwrap()
+            .expect("snapshot commit for B");
+
+        // Task C depends on both A and B: inherits sha_a and merges sha_b cleanly!
+        let wt_c = mgr.create(&repo, Some("c"), Some(&sha_a)).unwrap();
+        mgr.merge_commits(&wt_c, &[sha_b]).unwrap();
+        assert_eq!(
+            fs::read_to_string(wt_c.root.join("src/a.txt")).unwrap().trim(),
+            "from A"
+        );
+        assert_eq!(
+            fs::read_to_string(wt_c.root.join("src/b.txt")).unwrap().trim(),
+            "from B"
+        );
+
+        // Conflicting merge is rejected cleanly with the conflicting path named.
+        let wt_conflict_1 = mgr.create(&repo, Some("conf1"), None).unwrap();
+        fs::write(wt_conflict_1.root.join("src/base.txt"), "branch 1\n").unwrap();
+        let sha_c1 = mgr.commit_snapshot(&wt_conflict_1, "c1").unwrap().unwrap();
+        let wt_conflict_2 = mgr.create(&repo, Some("conf2"), None).unwrap();
+        fs::write(wt_conflict_2.root.join("src/base.txt"), "branch 2\n").unwrap();
+        let sha_c2 = mgr.commit_snapshot(&wt_conflict_2, "c2").unwrap().unwrap();
+        let wt_merge_fail = mgr.create(&repo, Some("mergefail"), Some(&sha_c1)).unwrap();
+        let err = mgr.merge_commits(&wt_merge_fail, &[sha_c2]).unwrap_err();
+        assert!(err.to_string().contains("src/base.txt"), "{err}");
+
+        // PolicyEngine::evaluate_write_scope enforces per-task allowed_files.
+        let policy = PolicyEngine::default();
+        assert_eq!(
+            policy
+                .evaluate_write_scope(&repo, Path::new("src/a.txt"), &["src/".to_string()])
+                .decision,
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy
+                .evaluate_write_scope(&repo, Path::new("README.md"), &["src/a.txt".to_string()])
+                .decision,
+            PolicyDecision::Deny
+        );
+
+        // Applying snapshot commit A onto the user's repo stages src/a.txt without committing.
+        let applied = mgr.apply_commit_to_repo(&repo, &sha_a).unwrap();
+        assert_eq!(applied, sha_a);
+        assert_eq!(
+            fs::read_to_string(repo.join("src/a.txt")).unwrap().trim(),
+            "from A"
+        );
     }
 }

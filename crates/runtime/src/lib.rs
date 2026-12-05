@@ -14,8 +14,8 @@ use chrono::Utc;
 use futures::future::{BoxFuture, join_all};
 use orchestra_agent_api::{
     AgentBackend, AgentDiagnostics, AgentError, ApprovalContext, ApprovalDecision,
-    ApprovalHandler, ApprovalRequest, LoginInstruction, SandboxPolicy, TaskExecutionRequest,
-    TaskExecutionResult, TaskKind,
+    ApprovalHandler, ApprovalRequest, LoginInstruction, ReasoningEffort, SandboxPolicy,
+    TaskExecutionRequest, TaskExecutionResult, TaskKind,
 };
 use orchestra_agent_antigravity::AntigravityAdapter;
 use orchestra_agent_claude::ClaudeAdapter;
@@ -98,6 +98,7 @@ pub struct RunTaskRequest {
     /// Agents explicitly excluded (used by DAG scheduler for failure reassignment).
     pub excluded_agents: Vec<AgentKind>,
     pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub sandbox: SandboxPolicy,
     /// When true, require real OS-level sandboxing and reject adapters that cannot guarantee it.
     pub require_os_sandbox: bool,
@@ -106,6 +107,9 @@ pub struct RunTaskRequest {
     pub allow_unknown_auth: bool,
     /// Whether to inject bounded `memory_summary.md` (<10 KB) on fresh sessions.
     pub inject_memory_summary: bool,
+    /// Optional per-task write scope (`affected_files`). When set, live approval handlers
+    /// (`PolicyApprovalHandler`) deny file changes outside these paths before writing.
+    pub allowed_write_paths: Option<Vec<String>>,
 }
 
 impl RunTaskRequest {
@@ -119,20 +123,22 @@ impl RunTaskRequest {
             preferred_agent: None,
             excluded_agents: Vec::new(),
             model: None,
+            reasoning_effort: None,
             sandbox: SandboxPolicy::default(),
             require_os_sandbox: false,
             session_id: None,
             timeout_secs: None,
             allow_unknown_auth: true,
             inject_memory_summary: true,
+            allowed_write_paths: None,
         }
     }
 }
 
 /// Options for [`OrchestraRuntime::execute_plan_with`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PlanRunOptions {
-    /// Run each task in its own Git worktree.
+    /// Run each task in its own Git worktree (with automatic snapshot propagation `A -> B`).
     pub use_worktrees: bool,
     /// Maximum number of tasks a single provider works on at the same time. The router still
     /// picks the best agent for each task, among providers that have a free slot; when all
@@ -141,8 +147,29 @@ pub struct PlanRunOptions {
     /// Send each task's description to the agent unchanged, as an independent conversation,
     /// instead of the structured "Task [...]" prompt used for planned work.
     pub conversation_mode: bool,
+    /// Enforce declared `affected_files` as a write boundary (live via `PolicyApprovalHandler`
+    /// and post-execution Scope Gate on worktrees). Defaults to `true`.
+    pub enforce_file_scope: bool,
+    /// Optional model override forwarded to tasks in the plan.
+    pub model: Option<String>,
+    /// Optional reasoning effort forwarded to tasks in the plan.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Receives live progress, including agent activity per task.
     pub observer: Option<SchedulerObserver>,
+}
+
+impl Default for PlanRunOptions {
+    fn default() -> Self {
+        Self {
+            use_worktrees: false,
+            max_per_agent: None,
+            conversation_mode: false,
+            enforce_file_scope: true,
+            model: None,
+            reasoning_effort: None,
+            observer: None,
+        }
+    }
 }
 
 /// Complete outcome of a task run through the runtime.
@@ -162,6 +189,7 @@ pub struct OrchestraRuntime {
     memory: Option<Arc<RwLock<Box<dyn MemoryStore>>>>,
     policy: PolicyEngine,
     audit_log: Arc<RwLock<AuditLog>>,
+    task_write_scopes: Arc<RwLock<HashMap<Uuid, Vec<String>>>>,
     worktrees: Option<WorktreeManager>,
     event_bus: EventBus,
 }
@@ -243,6 +271,7 @@ impl OrchestraRuntime {
             memory,
             policy: PolicyEngine::default(),
             audit_log: Arc::new(RwLock::new(audit_log)),
+            task_write_scopes: Arc::new(RwLock::new(HashMap::new())),
             worktrees,
             event_bus: EventBus::default(),
         })
@@ -253,12 +282,12 @@ impl OrchestraRuntime {
     }
 
     /// Approval handler backed by this runtime's `PolicyEngine`, recording every decision in the
-    /// audit log. Commands or paths the policy marks as `Prompt` are denied, because no human
-    /// can be asked from a non-interactive task.
+    /// audit log and enforcing per-task `affected_files` write scopes when registered.
     pub fn approval_handler(&self) -> Arc<dyn ApprovalHandler> {
         Arc::new(PolicyApprovalHandler {
             policy: self.policy.clone(),
             audit_log: Arc::clone(&self.audit_log),
+            task_write_scopes: Arc::clone(&self.task_write_scopes),
         })
     }
 
@@ -401,8 +430,29 @@ impl OrchestraRuntime {
         planner_agent: Option<AgentKind>,
         cancel: CancellationToken,
     ) -> Result<ValidatedPlan, RuntimeError> {
+        self.plan_task_with_session(user_request, working_dir, planner_agent, None, cancel)
+            .await
+    }
+
+    /// Delegate structured task planning while optionally injecting context from an active session.
+    pub async fn plan_task_with_session(
+        &self,
+        user_request: &str,
+        working_dir: PathBuf,
+        planner_agent: Option<AgentKind>,
+        session_id: Option<Uuid>,
+        cancel: CancellationToken,
+    ) -> Result<ValidatedPlan, RuntimeError> {
         let memory_summary = self.load_memory_summary_text().await;
-        let prompt = build_planning_prompt(user_request, None, memory_summary.as_deref());
+        let session_context = match session_id {
+            Some(sid) => self.session_context_summary(sid, 6).await,
+            None => None,
+        };
+        let prompt = build_planning_prompt(
+            user_request,
+            session_context.as_deref(),
+            memory_summary.as_deref(),
+        );
 
         let mut req = RunTaskRequest::new(prompt, working_dir);
         req.task_kind = TaskKind::Architecture;
@@ -413,6 +463,53 @@ impl OrchestraRuntime {
         let outcome = self.execute(req, cancel).await?;
         let validated = parse_and_validate_plan(&outcome.result.final_text)?;
         Ok(validated)
+    }
+
+    /// Return a compact summary of recent turns in `session_id`, if present.
+    pub async fn session_context_summary(
+        &self,
+        session_id: Uuid,
+        max_recent_turns: usize,
+    ) -> Option<String> {
+        self.sessions
+            .read()
+            .await
+            .build_context_summary(session_id, max_recent_turns)
+    }
+
+    /// Record a completed Ágora or Multiagente orchestration step into a shared Orchestra session
+    /// so follow-up chat or planning turns retain full continuity.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_orchestra_turn(
+        &self,
+        session_id: Option<Uuid>,
+        working_dir: PathBuf,
+        agent: AgentKind,
+        prompt: String,
+        response: String,
+        duration_ms: u64,
+        files_changed: Vec<String>,
+    ) -> Result<Uuid, RuntimeError> {
+        let sid = session_id.unwrap_or_else(Uuid::new_v4);
+        let mut sessions = self.sessions.write().await;
+        if sessions.get(sid).is_none() {
+            sessions.create_session_with_id(sid, working_dir, None)?;
+        }
+        sessions.record_turn(
+            sid,
+            ConversationTurn {
+                task_id: Uuid::new_v4(),
+                agent,
+                prompt,
+                response,
+                timestamp: Utc::now(),
+                duration_ms,
+                usage: None,
+                files_changed,
+                requires_handoff: true,
+            },
+        )?;
+        Ok(sid)
     }
 
     /// Execute a validated DAG plan concurrently via `DagScheduler`, with automatic cross-provider
@@ -461,6 +558,9 @@ impl OrchestraRuntime {
             working_dir,
             use_worktrees,
             conversation_mode: options.conversation_mode,
+            enforce_file_scope: options.enforce_file_scope,
+            model: options.model.clone(),
+            reasoning_effort: options.reasoning_effort,
             slots: Arc::new(AgentSlots::new(options.max_per_agent)),
             observer: options.observer.clone(),
         });
@@ -597,13 +697,25 @@ impl OrchestraRuntime {
             working_dir: request.working_dir.clone(),
             provider_session_id,
             model: request.model.clone(),
+            reasoning_effort: request.reasoning_effort,
             sandbox: request.sandbox,
             require_os_sandbox: request.require_os_sandbox,
             timeout_secs: request.timeout_secs,
             extra_args: Vec::new(),
         };
 
+        let has_scope = request
+            .allowed_write_paths
+            .as_ref()
+            .is_some_and(|p| !p.is_empty());
+        if let Some(paths) = request.allowed_write_paths.clone().filter(|p| !p.is_empty()) {
+            self.task_write_scopes.write().await.insert(task_id, paths);
+        }
+
         let exec_result = backend.execute_task(exec_request, tx, cancel).await;
+        if has_scope {
+            self.task_write_scopes.write().await.remove(&task_id);
+        }
         let files_changed = forwarder.await.unwrap_or_default();
 
         match exec_result {
@@ -647,6 +759,7 @@ impl OrchestraRuntime {
                             duration_ms: result.duration_ms,
                             usage: result.usage.clone(),
                             files_changed: files_changed.clone(),
+                            requires_handoff: false,
                         },
                     )?;
                 }
@@ -735,6 +848,9 @@ struct RuntimeTaskRunner {
     working_dir: PathBuf,
     use_worktrees: bool,
     conversation_mode: bool,
+    enforce_file_scope: bool,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
     slots: Arc<AgentSlots>,
     observer: Option<SchedulerObserver>,
 }
@@ -830,6 +946,9 @@ impl TaskRunner for RuntimeTaskRunner {
         let base_dir = self.working_dir.clone();
         let use_worktrees = self.use_worktrees;
         let conversation_mode = self.conversation_mode;
+        let enforce_file_scope = self.enforce_file_scope;
+        let model = self.model.clone();
+        let reasoning_effort = self.reasoning_effort;
         let slots = Arc::clone(&self.slots);
         let observer = self.observer.clone();
 
@@ -884,15 +1003,52 @@ impl TaskRunner for RuntimeTaskRunner {
 
             // Optional Git worktree isolation for concurrent tasks. When isolation was requested,
             // a task never runs in the shared working directory: it fails instead.
-            let isolated_wt = if use_worktrees {
+            // If upstream dependencies produced snapshot commits, inherit them (`base_ref` + merge)
+            // so `A creates file -> B uses file` works seamlessly across isolated worktrees.
+            let mut merged_upstream = false;
+            let (isolated_wt, scope_baseline_wt) = if use_worktrees {
+                let mut upstream_entries: Vec<(&String, &String)> =
+                    ctx.dependency_commits.iter().collect();
+                upstream_entries.sort_by_key(|(k, _)| *k);
+                let mut upstream_shas: Vec<String> = Vec::new();
+                for (_, sha) in upstream_entries {
+                    if !upstream_shas.contains(sha) {
+                        upstream_shas.push(sha.clone());
+                    }
+                }
+                let base_ref = upstream_shas.first().map(String::as_str);
+
                 let created = match runtime.worktrees() {
-                    Some(wt_mgr) => wt_mgr.create(&base_dir, Some(&ctx.task.id), None),
+                    Some(wt_mgr) => wt_mgr.create(&base_dir, Some(&ctx.task.id), base_ref),
                     None => Err(SandboxError::Worktree(
                         "runtime has no managed worktree directory".to_string(),
                     )),
                 };
                 match created {
-                    Ok(wt) => Some(wt),
+                    Ok(wt) => {
+                        let mut scope_wt = wt.clone();
+                        if upstream_shas.len() > 1
+                            && let Some(wt_mgr) = runtime.worktrees()
+                        {
+                            if let Err(err) = wt_mgr.merge_commits(&wt, &upstream_shas[1..]) {
+                                let _ = wt_mgr.remove(&base_dir, &wt.root, true);
+                                return Err(TaskAttemptFailure {
+                                    agent: None,
+                                    message: format!(
+                                        "could not merge upstream worktree changes for task '{}': {err}",
+                                        ctx.task.id
+                                    ),
+                                    retryable: false,
+                                    rate_limited: false,
+                                });
+                            }
+                            merged_upstream = true;
+                            if let Ok(post_merge_head) = wt_mgr.head_sha(&wt.root) {
+                                scope_wt.head_sha = post_merge_head;
+                            }
+                        }
+                        (Some(wt), Some(scope_wt))
+                    }
                     Err(err) => {
                         // `execute_plan` already verified the repository, so what remains is
                         // most likely transient (e.g. a Git lock); allow a retry.
@@ -909,7 +1065,7 @@ impl TaskRunner for RuntimeTaskRunner {
                     }
                 }
             } else {
-                None
+                (None, None)
             };
             let task_cwd = isolated_wt
                 .as_ref()
@@ -947,6 +1103,11 @@ impl TaskRunner for RuntimeTaskRunner {
             req.timeout_secs = ctx.task.timeout_secs;
             req.excluded_agents = ctx.excluded_agents;
             req.forced_agent = Some(agent);
+            req.model = model;
+            req.reasoning_effort = reasoning_effort;
+            if enforce_file_scope && !ctx.task.affected_files.is_empty() {
+                req.allowed_write_paths = Some(ctx.task.affected_files.clone());
+            }
 
             // Feed the RTOS progress watchdog on every streamed event for this attempt
             // and relay activity to the observer when present.
@@ -981,10 +1142,70 @@ impl TaskRunner for RuntimeTaskRunner {
                 forward(env);
             }
 
-            // Keep the worktree whenever it holds work for the user to review; only discard
-            // worktrees the task left untouched.
+            // Layer A Scope Gate: if the task declared `affected_files` and ran in an isolated
+            // worktree, verify it did not modify files outside its declared scope before snapshotting.
+            if let (Ok(ok), Some(scope_wt), Some(wt_mgr)) =
+                (&outcome, scope_baseline_wt.as_ref(), runtime.worktrees())
+                && enforce_file_scope
+                && !ctx.task.affected_files.is_empty()
+            {
+                match wt_mgr.out_of_scope_files(scope_wt, &ctx.task.affected_files) {
+                    Ok(violations) if !violations.is_empty() => {
+                        let kept_path = isolated_wt
+                            .map(|wt| wt.root)
+                            .unwrap_or_else(|| scope_wt.root.clone());
+                        return Err(TaskAttemptFailure {
+                            agent: Some(ok.result.agent.clone()),
+                            message: format!(
+                                "task '{}' modified files outside declared affected_files ({}): {}; \
+                                 worktree kept for inspection in {}",
+                                ctx.task.id,
+                                ctx.task.affected_files.join(", "),
+                                violations.join(", "),
+                                kept_path.display()
+                            ),
+                            retryable: true,
+                            rate_limited: false,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "scope gate could not inspect worktree {}: {err}",
+                            scope_wt.root.display()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // Snapshot any worktree changes into a local detached commit so downstream dependent
+            // tasks inherit these files automatically without touching the user's main branch.
+            let mut result_commit = None;
+            if outcome.is_ok()
+                && let (Some(wt), Some(wt_mgr)) = (isolated_wt.as_ref(), runtime.worktrees())
+            {
+                let msg = format!("orchestra(task:{})", ctx.task.id);
+                match wt_mgr.commit_snapshot(wt, &msg) {
+                    Ok(sha) => result_commit = sha,
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to create worktree snapshot commit for {}: {err}",
+                            ctx.task.id
+                        );
+                    }
+                }
+            }
+
+            // Keep the worktree whenever it holds work (or merged upstream work) for the user to
+            // review; only discard worktrees the task left completely untouched.
             let kept_worktree = match (isolated_wt, runtime.worktrees()) {
-                (Some(wt), Some(wt_mgr)) => keep_or_discard_worktree(wt_mgr, &base_dir, wt),
+                (Some(wt), Some(wt_mgr)) => {
+                    if merged_upstream || result_commit.is_some() {
+                        Some(wt.root)
+                    } else {
+                        keep_or_discard_worktree(wt_mgr, &base_dir, wt)
+                    }
+                }
                 _ => None,
             };
 
@@ -994,6 +1215,7 @@ impl TaskRunner for RuntimeTaskRunner {
                     output: ok.result.final_text,
                     duration_ms: ok.result.duration_ms,
                     worktree: kept_worktree,
+                    result_commit,
                     session_id: Some(ok.session_id),
                 }),
                 Err(err) => {
@@ -1060,22 +1282,35 @@ fn keep_or_discard_worktree(
     }
 }
 
-/// [`ApprovalHandler`] that applies the runtime's [`PolicyEngine`] to agent requests.
+/// [`ApprovalHandler`] that applies the runtime's [`PolicyEngine`] (plus per-task write scopes)
+/// to agent approval requests.
 struct PolicyApprovalHandler {
     policy: PolicyEngine,
     audit_log: Arc<RwLock<AuditLog>>,
+    task_write_scopes: Arc<RwLock<HashMap<Uuid, Vec<String>>>>,
 }
 
 impl PolicyApprovalHandler {
     /// Most restrictive evaluation wins: `Deny` over `Prompt` over `Allow`.
-    fn evaluate(&self, ctx: &ApprovalContext, request: &ApprovalRequest) -> PolicyEvaluation {
+    fn evaluate(
+        &self,
+        ctx: &ApprovalContext,
+        request: &ApprovalRequest,
+        allowed_write_paths: Option<&[String]>,
+    ) -> PolicyEvaluation {
         let evaluations: Vec<PolicyEvaluation> = match request {
             ApprovalRequest::Command { command, .. } => {
                 vec![self.policy.evaluate_command(command)]
             }
             ApprovalRequest::FileChange { paths, .. } => paths
                 .iter()
-                .map(|path| self.policy.evaluate_path(&ctx.workspace_root, path))
+                .map(|path| match allowed_write_paths {
+                    Some(scope) if !scope.is_empty() => {
+                        self.policy
+                            .evaluate_write_scope(&ctx.workspace_root, path, scope)
+                    }
+                    _ => self.policy.evaluate_path(&ctx.workspace_root, path),
+                })
                 .collect(),
         };
         let rank = |d: PolicyDecision| match d {
@@ -1101,7 +1336,11 @@ impl ApprovalHandler for PolicyApprovalHandler {
         request: &'a ApprovalRequest,
     ) -> BoxFuture<'a, ApprovalDecision> {
         Box::pin(async move {
-            let evaluation = self.evaluate(ctx, request);
+            let scope = {
+                let scopes = self.task_write_scopes.read().await;
+                scopes.get(&ctx.task_id).cloned()
+            };
+            let evaluation = self.evaluate(ctx, request, scope.as_deref());
             let operation = match request {
                 ApprovalRequest::Command { .. } => "approve_command",
                 ApprovalRequest::FileChange { .. } => "approve_file_change",

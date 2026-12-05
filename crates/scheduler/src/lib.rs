@@ -170,6 +170,9 @@ pub struct TaskAttemptContext {
     pub excluded_agents: Vec<AgentKind>,
     /// Outputs produced by direct upstream dependency tasks (`dep_id -> summary/output`).
     pub dependency_outputs: HashMap<String, String>,
+    /// Upstream Git snapshot commits to inherit when running in isolated worktrees
+    /// (`task_id -> commit_sha`), including transitive commits across read-only intermediaries.
+    pub dependency_commits: HashMap<String, String>,
     /// Progress watchdog handle: call `heartbeat.kick()` whenever the task emits activity.
     pub heartbeat: TaskHeartbeat,
 }
@@ -183,6 +186,9 @@ pub struct TaskAttemptSuccess {
     /// Isolated worktree kept for review because the task left changes in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    /// Snapshot commit SHA capturing this task's worktree changes for downstream inheritance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_commit: Option<String>,
     /// Orchestra session holding the conversation, so it can be continued later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Uuid>,
@@ -225,6 +231,9 @@ pub struct TaskRunRecord {
     /// Isolated worktree holding the task's changes, kept for the user to review and merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    /// Snapshot commit SHA capturing this task's worktree changes for downstream inheritance/apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_commit: Option<String>,
     /// Orchestra session holding the conversation, so it can be continued later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Uuid>,
@@ -567,6 +576,7 @@ impl DagScheduler {
         let mut in_flight: HashSet<String> = HashSet::new();
         let mut records: HashMap<String, TaskRunRecord> = HashMap::new();
         let mut outputs: HashMap<String, String> = HashMap::new();
+        let mut effective_commits: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let mut exclusive_running = false;
 
         let semaphore = Arc::new(Semaphore::new(self.config.max_concurrency.max(1)));
@@ -641,6 +651,14 @@ impl DagScheduler {
                         .iter()
                         .filter_map(|d| outputs.get(d).map(|o| (d.clone(), o.clone())))
                         .collect();
+                    let mut dep_commits: HashMap<String, String> = HashMap::new();
+                    for dep in &task.dependencies {
+                        if let Some(entries) = effective_commits.get(dep) {
+                            for (src_id, sha) in entries {
+                                dep_commits.insert(src_id.clone(), sha.clone());
+                            }
+                        }
+                    }
 
                     let task_clone = task.clone();
                     let runner_clone = Arc::clone(&runner);
@@ -660,6 +678,7 @@ impl DagScheduler {
                             plan_id,
                             task_clone,
                             dep_outputs,
+                            dep_commits,
                             runner_clone,
                             attempt_cancel,
                             max_retries,
@@ -691,6 +710,7 @@ impl DagScheduler {
                             reassigned_from: Vec::new(),
                             output: None,
                             worktree: None,
+                            result_commit: None,
                             session_id: None,
                             error: Some("cancelled before execution".to_string()),
                             duration_ms: 0,
@@ -717,6 +737,26 @@ impl DagScheduler {
                         ScheduledTaskState::Completed => {
                             if let Some(out) = &rec.output {
                                 outputs.insert(task_id.clone(), out.clone());
+                            }
+                            if let Some(sha) = &rec.result_commit {
+                                effective_commits
+                                    .insert(task_id.clone(), vec![(task_id.clone(), sha.clone())]);
+                            } else {
+                                // Carry forward upstream snapshot commits across read-only / no-op tasks
+                                // so transitive dependents still inherit earlier file edits.
+                                let mut inherited = Vec::new();
+                                for dep in &tasks_by_id[&task_id].dependencies {
+                                    if let Some(entries) = effective_commits.get(dep) {
+                                        for entry in entries {
+                                            if !inherited.contains(entry) {
+                                                inherited.push(entry.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if !inherited.is_empty() {
+                                    effective_commits.insert(task_id.clone(), inherited);
+                                }
                             }
                             if let Some(children) = dependents.get(&task_id) {
                                 for child in children {
@@ -802,6 +842,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
     plan_id: Uuid,
     task: PlannedTask,
     dependency_outputs: HashMap<String, String>,
+    dependency_commits: HashMap<String, String>,
     runner: Arc<R>,
     cancel: CancellationToken,
     max_retries: u32,
@@ -826,6 +867,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
                 reassigned_from: excluded_agents,
                 output: None,
                 worktree: None,
+                result_commit: None,
                 session_id: None,
                 error: Some("cancelled".to_string()),
                 duration_ms: total_started.elapsed().as_millis() as u64,
@@ -847,6 +889,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
             attempt,
             excluded_agents: excluded_agents.clone(),
             dependency_outputs: dependency_outputs.clone(),
+            dependency_commits: dependency_commits.clone(),
             heartbeat: heartbeat.clone(),
         };
 
@@ -873,6 +916,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
                     reassigned_from: excluded_agents,
                     output: Some(success.output),
                     worktree: success.worktree,
+                    result_commit: success.result_commit,
                     session_id: success.session_id,
                     error: None,
                     duration_ms: total_started.elapsed().as_millis() as u64,
@@ -908,6 +952,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
                         reassigned_from: excluded_agents,
                         output: None,
                         worktree: None,
+                        result_commit: None,
                         session_id: None,
                         error: Some("cancelled".to_string()),
                         duration_ms: total_started.elapsed().as_millis() as u64,
@@ -939,6 +984,7 @@ async fn execute_task_with_retries<R: TaskRunner + 'static>(
         reassigned_from: excluded_agents,
         output: None,
         worktree: None,
+        result_commit: None,
         session_id: None,
         error: Some(last_error),
         duration_ms: total_started.elapsed().as_millis() as u64,
@@ -1017,6 +1063,7 @@ fn mark_downstream_skipped(
                         reassigned_from: Vec::new(),
                         output: None,
                         worktree: None,
+                        result_commit: None,
                         session_id: None,
                         error: Some(format!("skipped because upstream task '{failed_id}' failed")),
                         duration_ms: 0,
@@ -1094,6 +1141,7 @@ mod tests {
                     output: format!("done:{}", ctx.task.id),
                     duration_ms: 15,
                     worktree: None,
+                    result_commit: None,
                     session_id: None,
                 })
             })
@@ -1223,6 +1271,7 @@ mod tests {
                     output: format!("ok:{}", ctx.task.id),
                     duration_ms: 45,
                     worktree: None,
+                    result_commit: None,
                     session_id: None,
                 })
             })
@@ -1323,6 +1372,7 @@ mod tests {
                     output: ctx.task.id,
                     duration_ms: 5,
                     worktree: None,
+                    result_commit: None,
                     session_id: None,
                 })
             })
@@ -1466,6 +1516,7 @@ mod tests {
                     output: "completed with heartbeats".to_string(),
                     duration_ms: 125,
                     worktree: None,
+                    result_commit: None,
                     session_id: None,
                 })
             })

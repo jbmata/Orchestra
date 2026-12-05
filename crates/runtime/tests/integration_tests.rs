@@ -1271,6 +1271,7 @@ async fn parallel_conversations_respect_per_agent_limit_and_stream_progress() {
         max_per_agent: Some(1),
         conversation_mode: true,
         observer: Some(tx),
+        ..PlanRunOptions::default()
     };
     let config = SchedulerConfig {
         max_concurrency: 4,
@@ -1574,6 +1575,7 @@ async fn rtos_scheduler_serializes_overlapping_writers_in_runtime_plan() {
                 max_per_agent: None,
                 conversation_mode: false,
                 observer: Some(tx),
+                ..PlanRunOptions::default()
             },
             CancellationToken::new(),
         )
@@ -1597,5 +1599,234 @@ async fn rtos_scheduler_serializes_overlapping_writers_in_runtime_plan() {
     assert!(
         a1_finished < a2_started,
         "overlapping writer a2 must wait until a1 releases src/app.rs lock: {events:?}"
+    );
+}
+
+fn create_mock_gemini_dag_writer(dir: &Path) -> PathBuf {
+    let unix = r#"
+if [ "$1" = "--version" ]; then echo "gemini 0.9.0-mock"; exit 0; fi
+PROMPT="$(cat)"
+if echo "$PROMPT" | grep -q 'Task \[a\]'; then
+  echo "from-a" > alpha.txt
+  MSG="wrote alpha.txt"
+elif echo "$PROMPT" | grep -q 'Task \[b\]'; then
+  echo "from-b" > beta.txt
+  MSG="wrote beta.txt"
+elif echo "$PROMPT" | grep -q 'Task \[c\]'; then
+  if [ ! -f alpha.txt ] || [ ! -f beta.txt ]; then
+    echo "missing upstream files" >&2
+    exit 1
+  fi
+  cat alpha.txt beta.txt > combined.txt
+  MSG="combined upstream files"
+else
+  MSG="noop"
+fi
+echo '{"type":"init","session_id":"gemini-dag-1","model":"gemini-2.5-pro"}'
+echo "{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"$MSG\",\"delta\":false}"
+echo '{"type":"result","status":"success","stats":{"input_tokens":10,"output_tokens":5,"duration_ms":20}}'
+"#;
+    let win = r#"
+if "%~1"=="--version" (echo gemini 0.9.0-mock & exit /b 0)
+powershell -NoProfile -Command "$p = [Console]::In.ReadToEnd(); if ($p -like '*Task `[a`]*') { Set-Content -Path 'alpha.txt' -Value 'from-a' } elseif ($p -like '*Task `[b`]*') { Set-Content -Path 'beta.txt' -Value 'from-b' } elseif ($p -like '*Task `[c`]*') { if (-not (Test-Path 'alpha.txt') -or -not (Test-Path 'beta.txt')) { [Console]::Error.WriteLine('missing upstream files'); exit 1 }; ((Get-Content 'alpha.txt') + '+' + (Get-Content 'beta.txt')) | Set-Content -Path 'combined.txt' }"
+if errorlevel 1 exit /b 1
+echo {"type":"init","session_id":"gemini-dag-1","model":"gemini-2.5-pro"}
+echo {"type":"message","role":"assistant","content":"dag task ok","delta":false}
+echo {"type":"result","status":"success","stats":{"input_tokens":10,"output_tokens":5,"duration_ms":20}}
+"#;
+    write_mock_script(dir, "mock-gemini-dag-writer", unix, win)
+}
+
+#[tokio::test]
+async fn regression_worktree_propagates_files_across_dependent_tasks() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo_with_commit(&repo);
+
+    let storage = tmp.path().join(".orchestra");
+    let runtime = runtime_with_gemini(&storage, create_mock_gemini_dag_writer(tmp.path()));
+
+    // Parallel wave: `a` creates alpha.txt and `b` creates beta.txt.
+    // Downstream `c` depends on BOTH `a` and `b` and fails if either file is absent!
+    let validated = orchestra_planner::parse_and_validate_plan(
+        r#"{
+            "goal": "Propagate files across isolated worktrees",
+            "requirements": [],
+            "constraints": [],
+            "tasks": [
+                {"id": "a", "title": "Create alpha", "description": "create alpha.txt", "task_kind": "coding", "dependencies": [], "affected_files": ["alpha.txt"], "priority": "normal"},
+                {"id": "b", "title": "Create beta", "description": "create beta.txt", "task_kind": "coding", "dependencies": [], "affected_files": ["beta.txt"], "priority": "normal"},
+                {"id": "c", "title": "Combine both", "description": "read alpha.txt and beta.txt into combined.txt", "task_kind": "coding", "dependencies": ["a", "b"], "affected_files": ["combined.txt"], "priority": "normal"}
+            ]
+        }"#,
+    )
+    .expect("valid diamond plan");
+
+    let report = runtime
+        .execute_plan(
+            &validated,
+            repo.clone(),
+            SchedulerConfig {
+                max_concurrency: 2,
+                default_max_retries: 0,
+                default_timeout_secs: Some(30),
+                failure_policy: FailurePolicy::FailFast,
+                max_backoff_ms: Some(10),
+                ..SchedulerConfig::default()
+            },
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("plan runs");
+
+    assert!(report.succeeded, "A+B -> C must propagate files cleanly: {report:?}");
+    let task_c = report.tasks.iter().find(|t| t.task_id == "c").unwrap();
+    let wt_c = task_c.worktree.as_ref().expect("worktree kept for C");
+    assert!(wt_c.join("alpha.txt").is_file(), "alpha.txt inherited by C");
+    assert!(wt_c.join("beta.txt").is_file(), "beta.txt inherited by C");
+    let combined = fs::read_to_string(wt_c.join("combined.txt")).expect("combined.txt created by C");
+    assert!(combined.contains("from-a") && combined.contains("from-b"), "{combined}");
+    assert!(task_c.result_commit.is_some(), "snapshot commit recorded for C");
+    assert!(!repo.join("combined.txt").exists(), "source repo stays untouched until applied");
+
+    // Explicitly apply C's snapshot commit to the user's repo.
+    let sha_c = task_c.result_commit.as_deref().unwrap();
+    runtime
+        .worktrees()
+        .unwrap()
+        .apply_commit_to_repo(&repo, sha_c)
+        .expect("apply snapshot cleanly");
+    assert!(repo.join("combined.txt").is_file(), "combined.txt applied to source repo");
+}
+
+#[tokio::test]
+async fn regression_worktree_scope_gate_rejects_edits_outside_affected_files() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo_with_commit(&repo);
+
+    let storage = tmp.path().join(".orchestra");
+    // `create_mock_gemini_writer` always writes `agent-output.txt`,
+    // but this task only declares `affected_files: ["declared-only.txt"]`.
+    let runtime = runtime_with_gemini(&storage, create_mock_gemini_writer(tmp.path()));
+
+    let validated = orchestra_planner::parse_and_validate_plan(
+        r#"{
+            "goal": "Reject out-of-scope edits",
+            "requirements": [],
+            "constraints": [],
+            "tasks": [
+                {"id": "t1", "title": "Scoped edit", "description": "only touch declared-only.txt", "task_kind": "coding", "dependencies": [], "affected_files": ["declared-only.txt"], "priority": "normal"},
+                {"id": "t2", "title": "Downstream", "description": "must be skipped", "task_kind": "coding", "dependencies": ["t1"], "affected_files": [], "priority": "normal"}
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let report = runtime
+        .execute_plan(
+            &validated,
+            repo.clone(),
+            SchedulerConfig {
+                max_concurrency: 1,
+                default_max_retries: 0,
+                default_timeout_secs: Some(30),
+                failure_policy: FailurePolicy::ContinueIndependent,
+                max_backoff_ms: Some(10),
+                ..SchedulerConfig::default()
+            },
+            true,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("plan returns report");
+
+    assert!(!report.succeeded, "out-of-scope edit must fail the task");
+    let t1 = &report.tasks[0];
+    assert_eq!(t1.state, ScheduledTaskState::Failed);
+    let err = t1.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("outside declared affected_files") && err.contains("agent-output.txt"),
+        "error must explain the scope violation: {err}"
+    );
+    assert_eq!(report.tasks[1].state, ScheduledTaskState::Skipped);
+    assert!(!repo.join("agent-output.txt").exists(), "source repo untouched");
+}
+
+#[tokio::test]
+async fn regression_policy_approval_handler_enforces_live_write_scope() {
+    let tmp = tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let capture = tmp.path().join("scope_capture.jsonl");
+
+    // Mock app-server requests approval for:
+    //   1) `allowed.txt` (in scope -> must be accepted)
+    //   2) `unauthorized.txt` (inside workspace, but outside `allowed_write_paths` -> must be declined!)
+    let mut steps = app_server_handshake();
+    steps.extend([
+        Step::Recv, // turn/start
+        Step::Send(r#"{"id":3,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}"#),
+        Step::Send(
+            r#"{"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-1","startedAtMs":0,"item":{"type":"fileChange","id":"fc-ok","status":"inProgress","changes":[{"path":"allowed.txt","kind":{"type":"update","move_path":null},"diff":""}]}}}"#,
+        ),
+        Step::Send(
+            r#"{"id":"srv-ok","method":"item/fileChange/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"fc-ok","startedAtMs":0}}"#,
+        ),
+        Step::Recv, // must be accept!
+        Step::Send(
+            r#"{"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-1","startedAtMs":0,"item":{"type":"fileChange","id":"fc-bad","status":"inProgress","changes":[{"path":"unauthorized.txt","kind":{"type":"update","move_path":null},"diff":""}]}}}"#,
+        ),
+        Step::Send(
+            r#"{"id":"srv-scope","method":"item/fileChange/requestApproval","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"fc-bad","startedAtMs":0}}"#,
+        ),
+        Step::Recv, // must be decline!
+        Step::Send(
+            r#"{"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","completedAtMs":0,"item":{"type":"agentMessage","id":"msg-1","text":"Blocked"}}}"#,
+        ),
+        Step::Send(
+            r#"{"method":"turn/completed","params":{"threadId":"thr-1","turnId":"turn-1","turn":{"id":"turn-1","status":"completed","error":null}}}"#,
+        ),
+    ]);
+    let mock_bin = create_mock_app_server(tmp.path(), "mock-scope-server", &capture, &steps);
+
+    let storage = tmp.path().join(".orchestra").join("sessions");
+    let mut runtime = OrchestraRuntime::empty(Some(storage), RouterConfig::default()).unwrap();
+    let adapter = CodexAdapter::with_binary(mock_bin).with_app_server(runtime.approval_handler());
+    runtime.register_backend(Arc::new(adapter));
+
+    let mut req = RunTaskRequest::new("Attempt in-scope and out-of-scope edits", workspace);
+    req.forced_agent = Some(AgentKind::Codex);
+    req.sandbox = SandboxPolicy::WorkspaceWrite;
+    req.allowed_write_paths = Some(vec!["allowed.txt".to_string()]);
+
+    let outcome = runtime
+        .execute(req, CancellationToken::new())
+        .await
+        .expect("turn completes");
+    assert_eq!(outcome.result.final_text, "Blocked");
+
+    let sent = read_capture(&capture);
+    let decision = |id: &str| {
+        sent.iter()
+            .find(|m| m["id"] == id)
+            .map(|m| m["result"]["decision"].clone())
+    };
+    assert_eq!(
+        decision("srv-ok"),
+        Some(serde_json::json!("accept")),
+        "in-scope file change must be accepted: {sent:?}"
+    );
+    assert_eq!(
+        decision("srv-scope"),
+        Some(serde_json::json!("decline")),
+        "live approval handler must decline out-of-scope file change before disk write: {sent:?}"
+    );
+
+    let audit = fs::read_to_string(tmp.path().join(".orchestra").join("audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("approve_file_change") && audit.contains("outside task affected_files scope"),
+        "{audit}"
     );
 }

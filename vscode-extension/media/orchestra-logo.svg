@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Orchestra logo">
+  <rect width="512" height="512" rx="96" fill="#000000"/>
+  <path fill="#FFFFFF" d="M 130 356 A 126 126 0 0 1 382 356 L 346 356 A 90 90 0 0 0 166 356 Z"/>
+  <path fill="#FFFFFF" d="M 56 356 A 200 200 0 0 1 237 156.90 L 237 193.10 A 164 164 0 0 0 92 356 Z"/>
+  <path fill="#FFFFFF" d="M 275 156.90 A 200 200 0 0 1 456 356 L 420 356 A 164 164 0 0 0 275 193.10 Z"/>
+</svg>

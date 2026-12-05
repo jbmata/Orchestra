@@ -315,6 +315,44 @@ pub struct SessionHandle {
     pub created_at: DateTime<Utc>,
 }
 
+/// Normalized reasoning / thinking effort level translated to each provider's native CLI flag.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Max => "max",
+        };
+        f.write_str(label)
+    }
+}
+
+impl FromStr for ReasoningEffort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "bajo" => Ok(Self::Low),
+            "medium" | "med" | "medio" => Ok(Self::Medium),
+            "high" | "alto" => Ok(Self::High),
+            "max" | "xhigh" | "maximo" | "máximo" => Ok(Self::Max),
+            other => Err(format!("unknown reasoning effort: {other}")),
+        }
+    }
+}
+
 /// Request to execute a task on a specific backend adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskExecutionRequest {
@@ -325,6 +363,8 @@ pub struct TaskExecutionRequest {
     pub provider_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub sandbox: SandboxPolicy,
     /// When true, the adapter must guarantee real OS-level sandboxing or fail with `UnsupportedSandbox`.
@@ -344,6 +384,7 @@ impl TaskExecutionRequest {
             working_dir,
             provider_session_id: None,
             model: None,
+            reasoning_effort: None,
             sandbox: SandboxPolicy::default(),
             require_os_sandbox: false,
             timeout_secs: None,

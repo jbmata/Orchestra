@@ -1,11 +1,13 @@
 # Pendientes
 
+- [ ] Subir a GitHub: identificar el repositorio de destino y recuperar acceso; no hay remoto configurado (2026-12-05).
+
 _Última actualización: 2026-11-26_
 
 ## Prioridad inmediata — análisis 2026-11-25
 - [x] Corregir la selección inicial del paquete `dist/Orchestra`: ahora elige el proyecto situado encima de `dist` aunque el directorio de trabajo provenga de una carpeta protegida de Codex. Regresión WPF añadida; evita la causa observada de `session persistence I/O error: Acceso denegado (os error 5)` (**Comprobado** por código y prueba del resolver, 2026-11-25).
 - [x] Corregida el 2026-11-25 la terminación del árbol de procesos en `orchestra-executor` con Job Object / grupo de procesos ([[2026-11-25-contencion-procesos-job-object]]). Pasan `timeout_covers_closed_pipes_and_kills_descendant_process_tree`, `probe_timeout_covers_pipes_inherited_by_descendant_after_parent_exit` y la nueva regresión de nieto huérfano, que se valida a sí misma (3 pasadas seguidas, **Comprobado** en Windows).
-- [ ] Propagar los cambios de archivos entre tareas dependientes de `run-plan --worktrees` y añadir una regresión A crea archivo → B lo utiliza. Actualmente cada intento parte del `HEAD` original y solo recibe el texto de las dependencias; conservar los worktrees permite revisión, pero no resuelve esta integración (**Comprobado** por código).
+- [x] Propagar los cambios de archivos entre tareas dependientes de `run-plan --worktrees` (`A + B → C` por commit snapshot + merge 3-way + `orchestra worktree apply`) y hacer cumplir `affected_files` con Scope Gate post-ejecución + bloqueo en vivo en `PolicyApprovalHandler` ([[2026-11-26-propagacion-worktrees-y-scope-gate]]). Implementado y verificado el 2026-11-26 con 4 tests nuevos (**Comprobado**).
 - [x] Poner `Orchestra/` bajo Git local con rama `main` y commit inicial de código, tests, documentación y Vault (2026-11-25). Ya cumple el requisito de repositorio con commit para crear worktrees; esto no resuelve la propagación de archivos entre tareas dependientes.
 - [ ] Con el primer CLI real autenticado, capturar su salida JSONL y añadirla como fixtures de los tests de parsers. Hoy los parsers se basan en documentación y código fuente, no en salidas reales.
 - [ ] Añadir tests a `cli` (0) y `memory` (1) (`scheduler` subió de 1 a 5 tests el 2026-11-26).
@@ -85,7 +87,7 @@ El usuario acepta este orden y la estructura compartida. Primera entrega y lími
 - [x] Implementar `crates/protocol` y `crates/app-server` (JSON-RPC sobre stdio, contrato versión 1 y tipos TS generados desde Rust).
 - [x] Desarrollar `vscode-extension/` (TypeScript + Webview API) sobre el runtime Rust a través del servidor.
 - [x] Primera entrega: detección, tarea individual con streaming y cancelación, panel compartido en `ui/` y paquete VSIX Windows x64. Ocho tests Rust y cinco Node, Clippy, activación y revisión visual en VS Code correctos; no se ejecutan tareas reales de IA.
-- [ ] Conectar continuidad de sesiones, planes/mapa y Ágora al protocolo y al panel; hoy solo están disponibles en CLI/WPF/runtime.
-- [ ] Probar una tarea y una cancelación con proveedor real autenticado desde la extensión; la detección real ya se revisó visualmente.
+- [x] Conectar continuidad de sesiones (`session_id`), modelo y razonamiento (`ReasoningEffort`), planes/grafo SVG multiagente (`plan/start` + `worktrees/apply`), Ágora en solo lectura (`agora/start`) y rueda de configuración (⚙) al protocolo y al panel compartido; verificado el 2026-11-26 con **98/98 tests Rust**, **6/6 tests Node**, Clippy `-D warnings` y `dist/orchestra-local.vsix` reconstruido (**Comprobado**).
+- [ ] Probar una tarea, Ágora, grafo Multiagente, flags de razonamiento (`--effort` / `model_reasoning_effort`) y cancelación con proveedores reales autenticados desde la extensión; la detección real inicial ya se revisó visualmente.
 - [ ] Elegir la tecnología del futuro IDE y alojar el mismo panel con su adaptador de host; WPF sigue vigente mientras tanto.
 - [ ] Preparar compilaciones de distribución optimizadas y otros sistemas/arquitecturas; el VSIX actual incluye un servidor de desarrollo Windows x64.

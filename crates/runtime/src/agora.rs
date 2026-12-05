@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use orchestra_agent_api::{AuthStatus, SandboxPolicy, TaskKind};
+use orchestra_agent_api::{AuthStatus, ReasoningEffort, SandboxPolicy, TaskKind};
 use orchestra_events::AgentKind;
 use orchestra_memory::SessionMemoryInput;
 use orchestra_sandbox::PolicyDecision;
@@ -65,6 +65,10 @@ pub struct AgoraRequest {
     pub min_agents: usize,
     /// Optional per-turn timeout in seconds for each agent contribution.
     pub timeout_secs: Option<u64>,
+    /// Optional normalized reasoning effort forwarded to every participating agent.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional active Orchestra session whose prior turns should inform the debate.
+    pub session_id: Option<Uuid>,
     /// Whether agents with `AuthStatus::Unknown` are allowed to participate (default: true).
     pub allow_unknown_auth: bool,
     /// Whether to include bounded project memory summary in Round 1 prompts (default: true).
@@ -84,6 +88,8 @@ impl AgoraRequest {
             synthesize: true,
             min_agents: 2,
             timeout_secs: Some(180),
+            reasoning_effort: None,
+            session_id: None,
             allow_unknown_auth: true,
             inject_memory_summary: true,
             record_memory: true,
@@ -264,10 +270,22 @@ impl OrchestraRuntime {
             );
         }
 
-        let memory_summary = if request.inject_memory_summary {
-            self.load_memory_summary_text().await
-        } else {
+        let mut context_blocks = Vec::new();
+        if let Some(sid) = request.session_id
+            && let Some(session_ctx) = self.session_context_summary(sid, 6).await
+        {
+            context_blocks.push(session_ctx);
+        }
+        if request.inject_memory_summary
+            && let Some(mem) = self.load_memory_summary_text().await
+            && !mem.trim().is_empty()
+        {
+            context_blocks.push(mem);
+        }
+        let memory_summary = if context_blocks.is_empty() {
             None
+        } else {
+            Some(context_blocks.join("\n\n"))
         };
 
         // 2. Execute deliberation rounds (concurrently across participants per round).
@@ -312,6 +330,7 @@ impl OrchestraRuntime {
                 };
                 let working_dir = request.working_dir.clone();
                 let timeout_secs = request.timeout_secs;
+                let reasoning_effort = request.reasoning_effort;
                 let allow_unknown_auth = request.allow_unknown_auth;
                 let cancel_child = cancel.clone();
 
@@ -322,6 +341,7 @@ impl OrchestraRuntime {
                     req.forced_agent = Some(agent.clone());
                     req.sandbox = SandboxPolicy::ReadOnly;
                     req.timeout_secs = timeout_secs;
+                    req.reasoning_effort = reasoning_effort;
                     req.allow_unknown_auth = allow_unknown_auth;
                     req.inject_memory_summary = false;
 
@@ -406,6 +426,7 @@ impl OrchestraRuntime {
             req.forced_agent = Some(moderator.clone());
             req.sandbox = SandboxPolicy::ReadOnly;
             req.timeout_secs = request.timeout_secs;
+            req.reasoning_effort = request.reasoning_effort;
             req.allow_unknown_auth = request.allow_unknown_auth;
             req.inject_memory_summary = false;
 

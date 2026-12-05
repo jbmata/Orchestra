@@ -89,6 +89,9 @@ enum Commands {
         task: String,
         #[arg(long, short = 'm')]
         model: Option<String>,
+        /// Reasoning / thinking effort level (low | medium | high | max).
+        #[arg(long)]
+        effort: Option<String>,
         #[arg(long, default_value = "workspace-write")]
         sandbox: String,
         /// Require real OS-level sandboxing (rejects adapters that cannot guarantee it on this OS).
@@ -172,6 +175,9 @@ enum Commands {
         /// Allow concurrent writers on overlapping `affected_files` (disables atomic file locks).
         #[arg(long)]
         no_resource_locks: bool,
+        /// Allow tasks in worktrees to modify files outside their declared `affected_files`.
+        #[arg(long)]
+        allow_out_of_scope: bool,
         /// Stream live progress as JSON lines (one event per line, then a `plan_report` line).
         #[arg(long)]
         events: bool,
@@ -262,6 +268,13 @@ enum WorktreeAction {
         path: PathBuf,
         #[arg(long)]
         force: bool,
+        #[arg(long, short = 'C')]
+        cwd: Option<PathBuf>,
+    },
+    /// Apply a worktree's changes (by worktree path or snapshot commit SHA) into the local repo without committing.
+    Apply {
+        /// Worktree directory path or snapshot commit SHA.
+        target: String,
         #[arg(long, short = 'C')]
         cwd: Option<PathBuf>,
     },
@@ -446,6 +459,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             prefer,
             task,
             model,
+            effort,
             sandbox,
             require_os_sandbox,
             session,
@@ -468,6 +482,10 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             req.model = model;
+            req.reasoning_effort = match effort {
+                Some(e) => Some(e.parse().map_err(|err: String| err)?),
+                None => None,
+            };
             req.sandbox = sandbox_policy;
             req.require_os_sandbox = require_os_sandbox;
             req.session_id = session;
@@ -656,6 +674,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             max_per_agent,
             idle_timeout,
             no_resource_locks,
+            allow_out_of_scope,
             events,
             json,
         } => {
@@ -681,7 +700,9 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 use_worktrees: worktrees,
                 max_per_agent,
                 conversation_mode: false,
+                enforce_file_scope: !allow_out_of_scope,
                 observer: None,
+                ..PlanRunOptions::default()
             };
             run_plan_and_report(&runtime, &validated, working_dir, cfg, options, events, json)
                 .await?;
@@ -728,6 +749,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 max_per_agent: Some(max_per_agent),
                 conversation_mode: true,
                 observer: None,
+                ..PlanRunOptions::default()
             };
             run_plan_and_report(&runtime, &validated, working_dir, cfg, options, events, json)
                 .await?;
@@ -792,6 +814,18 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     mgr.remove(&explicit_cwd.unwrap_or(cwd), &path, force)?;
                     println!("Removed worktree {}", path.display());
+                }
+                WorktreeAction::Apply {
+                    target,
+                    cwd: explicit_cwd,
+                } => {
+                    let repo_dir = explicit_cwd.unwrap_or(cwd);
+                    let sha = mgr.apply_commit_to_repo(&repo_dir, &target)?;
+                    println!(
+                        "Applied snapshot {} into {} (staged, not committed — review with `git status` / `git diff --cached`).",
+                        &sha[..sha.len().min(12)],
+                        repo_dir.display()
+                    );
                 }
             }
         }
@@ -973,7 +1007,14 @@ async fn run_plan_and_report(
                 task.task_id, task.state, task.attempts, task.assigned_agent, task.duration_ms
             );
             if let Some(wt) = &task.worktree {
-                println!("      changes kept for review in {}", wt.display());
+                match &task.result_commit {
+                    Some(sha) => println!(
+                        "      changes kept for review in {} (snapshot {})",
+                        wt.display(),
+                        &sha[..sha.len().min(12)]
+                    ),
+                    None => println!("      changes kept for review in {}", wt.display()),
+                }
             }
         }
     }
