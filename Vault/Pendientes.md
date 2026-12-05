@@ -1,6 +1,6 @@
 # Pendientes
 
-- [ ] Subir a GitHub: identificar el repositorio de destino y recuperar acceso; no hay remoto configurado (2026-12-05).
+- [x] Subir a GitHub: repositorio privado `jbmata/Orchestra`, remoto `origin` (2026-12-05).
 
 _Última actualización: 2026-11-26_
 
